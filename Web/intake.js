@@ -49,6 +49,21 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
+    // Live and blur phone formatting as (xxx) xxx-xxxx
+    const phoneInput = document.getElementById("phone_number");
+    if (phoneInput) {
+        phoneInput.addEventListener("input", (e) => {
+            if (e.target.readOnly) return;
+            if (e.inputType && e.inputType.startsWith("deleteContent")) return;
+            e.target.value = formatPhoneNumber(e.target.value);
+        });
+        phoneInput.addEventListener("blur", (e) => {
+            if (!e.target.readOnly) {
+                e.target.value = formatPhoneNumber(e.target.value);
+            }
+        });
+    }
+
     // Initialize mode setup (also sets today's default contact_date)
     setMode("lead");
 
@@ -67,6 +82,24 @@ function escapeHtml(str) {
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
+}
+
+/**
+ * Format a 10-digit (or +1 / 1-prefixed) US phone number as (xxx) xxx-xxxx
+ */
+function formatPhoneNumber(raw) {
+    if (!raw) return "";
+    let digits = String(raw).replace(/\D/g, "");
+
+    // Strip leading "1" (handles +1 or 1-800-...)
+    if (digits.length === 11 && digits.startsWith("1")) {
+        digits = digits.slice(1);
+    }
+
+    if (digits.length === 0) return "";
+    if (digits.length <= 3) return `(${digits}`;
+    if (digits.length <= 6) return `(${digits.slice(0, 3)}) ${digits.slice(3)}`;
+    return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6, 10)}`;
 }
 
 /**
@@ -295,6 +328,7 @@ function getFilteredDemographics() {
                 row.friendly_name,
                 row.email,
                 row.phone,
+                formatPhoneNumber(row.phone),
                 row.co_signer_name,
                 row.co_signer_email,
                 row.city,
@@ -439,8 +473,9 @@ function renderDemographicsTable() {
             ? `<a href="mailto:${escapeHtml(row.email)}" class="demo-email-link" onclick="event.stopPropagation()">${escapeHtml(row.email)}</a>`
             : `<span class="demo-muted">—</span>`;
 
-        const phoneHtml = row.phone
-            ? escapeHtml(row.phone)
+        const formattedPhone = formatPhoneNumber(row.phone);
+        const phoneHtml = formattedPhone
+            ? escapeHtml(formattedPhone)
             : `<span class="demo-muted">—</span>`;
 
         const contactHtml = row.friendly_name
@@ -581,7 +616,7 @@ function exportDemographicsCSV() {
         r.display_name,
         r.friendly_name,
         r.email,
-        r.phone,
+        formatPhoneNumber(r.phone),
         r.co_signer_name,
         r.co_signer_email,
         r.entity_type,
@@ -698,7 +733,7 @@ function fillClientFields(clientData, catalogKey = "") {
 
     setVal("friendly_name", meta.friendly_name || clientData.display_name || "");
     setVal("primary_email", clientData.email || "");
-    setVal("phone_number", clientData.phone || "");
+    setVal("phone_number", formatPhoneNumber(clientData.phone || ""));
     setVal("entity_type", meta.entity_type || "");
     setVal("delivery_format", meta.delivery_format || meta.format || "electronic");
     setVal("co_signer_name", meta.co_signer_name || "");

@@ -543,6 +543,11 @@ textarea {
     color: var(--text-dark);
 }
 
+.demo-table th:nth-child(6),
+.demo-table tbody tr.demo-row td:nth-child(6) {
+    white-space: nowrap;
+}
+
 .demo-client-name {
     font-weight: 700;
     color: #0f172a;
