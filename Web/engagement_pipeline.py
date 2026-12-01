@@ -2350,50 +2350,43 @@ def build_engagement_story(form, include_esign_tags=False, include_cover_letter=
     story.append(_make_brand_header_table(styles))
     story.append(Spacer(1, 10))
 
-    alias_definitions = []
-
-    def build_acknowledgment_flowables(field_prefix, client_label, firm_label=None):
-        """Builds Adobe Sign short-aliased initial prompts (or [] for previews)."""
+    def build_acknowledgment_flowables(field_prefix, client_label="", firm_label=None):
+        """Builds Adobe Sign initial prompts (or [   ] for previews)."""
         if not include_esign_tags and (is_paper_delivery or use_duplex_breaks):
             return []
-
-        short_code = "w" if field_prefix == "welcome" else "a"
 
         def init_tag(signer_num):
             if not include_esign_tags:
                 return "[   ]"
-            alias_key = f"{short_code}{signer_num}"
-            full_field = f"{field_prefix}_es_signer{signer_num}_initials"
-            alias_definitions.append(f"{{{{#{alias_key}=*{full_field}}}}}")
-            return f"{{{{*{alias_key}}}}}"
+            return f"{{{{*{field_prefix}_es_signer{signer_num}_initials}}}}"
 
         ack_items = [Spacer(1, 6)]
         if is_org_type:
             if firm_label:
                 ack_items.append(Paragraph(
-                    f"{init_tag(1)} &nbsp;<strong>Firm Initials:</strong> {firm_label}",
+                    f"<strong>Firm Initials:</strong> &nbsp;{init_tag(1)} {firm_label}",
                     body_style
                 ))
                 ack_items.append(Spacer(1, 4))
             ack_items.append(Paragraph(
-                f"{init_tag(2)} &nbsp;<strong>Client Initials (Required):</strong> {client_label}",
+                f"<strong>Client Initials (Required):</strong> &nbsp;{init_tag(2)} {client_label}",
                 body_style
             ))
             if co_signer_email and "@" in co_signer_email:
                 ack_items.append(Spacer(1, 4))
                 ack_items.append(Paragraph(
-                    f"{init_tag(3)} &nbsp;<strong>Co-Signer Initials (Required):</strong> {client_label}",
+                    f"<strong>Co-Signer Initials (Required):</strong> &nbsp;{init_tag(3)} {client_label}",
                     body_style
                 ))
         else:
             ack_items.append(Paragraph(
-                f"{init_tag(1)} &nbsp;<strong>Client Initials (Required):</strong> {client_label}",
+                f"<strong>Client Initials (Required):</strong> &nbsp;{init_tag(1)} {client_label}",
                 body_style
             ))
             if co_signer_email and "@" in co_signer_email:
                 ack_items.append(Spacer(1, 4))
                 ack_items.append(Paragraph(
-                    f"{init_tag(2)} &nbsp;<strong>Co-Signer Initials (Required):</strong> {client_label}",
+                    f"<strong>Co-Signer Initials (Required):</strong> &nbsp;{init_tag(2)} {client_label}",
                     body_style
                 ))
         ack_items.append(Spacer(1, 8))
@@ -2419,8 +2412,8 @@ def build_engagement_story(form, include_esign_tags=False, include_cover_letter=
         # 1. Welcome Letter: Inject right before the first enumerated list item ("1. ...")
         if not in_agreement_section and not welcome_ack_injected and re.match(r'^\d+\.\s+', line_str):
             story.extend(build_acknowledgment_flowables(
-                field_prefix="welcome",
-                client_label="After signing, you will receive a fully executed copy. Please save this copy for your records, as it will also contain links to your Questionnaire, SharePoint folders, and Checklist.  Your links are included below for easy reference.",
+                field_prefix="",
+                client_label="",
                 firm_label=None
             ))
             welcome_ack_injected = True
@@ -2518,9 +2511,6 @@ def build_engagement_story(form, include_esign_tags=False, include_cover_letter=
         ])
 
     story.append(KeepTogether(sig_elements))
-    if include_esign_tags and alias_definitions:
-        alias_style = ParagraphStyle('AdobeAlias', parent=styles['Normal'], fontSize=1, leading=1, textColor=colors.white)
-        story.append(Paragraph(" ".join(alias_definitions), alias_style))
     return story
 
 def compile_reportlab_pdf_buffer(form, include_esign_tags=False, include_cover_letter=False):

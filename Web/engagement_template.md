@@ -5,7 +5,7 @@ Dear {{GREETING_NAME}},
 
 <b>Happy New Year!</b> We are delighted to continue to have you as our client and look forward to working with you to prepare your tax returns for the {{TAX_YEAR}} tax year.
 
-Included below are links to your tax questionnaire and your SharePoint site for document exchange and storage.
+<b>IMPORTANT - PLEASE REVIEW BEFORE SIGNING</b> The links below provide access to your personalized 2026 tax preparation documents and resources, including your Questionnaire, SharePoint folders, and Checklist.  Please take a moment to review these links before continuing.  Once you have completed the signing process, you will receive a fully executed copy of this agreement. Please download and save that copy in a convenient location, as it contains the links you will need throughout the tax preparation process.  You can return to your saved copy at any time to access your Questionnaire, upload tax documents to your SharePoint folders, and reference your Checklist.
 
 {% set ns = namespace(step=1) %}
 {% if SHAREPOINT_FOLDER_URL %}
@@ -22,7 +22,7 @@ As a reminder, related to certain data transmittal and data security considerati
 
 * <b>Note that we do not require written amounts for W-2 wage or Form 1099 investment income or retirement income amounts. Please provide the supporting statements for these items and we will extract the needed information for the returns.</b>
 
-* <b>Please avoid sending any documents</b> containing social security numbers, account information, or personal data <b>BY EMAIL</b>. This is NOT the most secure method for transmitting information. Alternatively, documents may be uploaded to our portal, sent via mail or hand delivered to our office.
+* <b>Please avoid sending any documents</b> containing social security numbers, account information, or personal data <b>BY EMAIL</b>. This is NOT the most secure method for transmitting information. Documents may be uploaded to our portal, sent via mail or hand delivered to our office.
 
 We appreciate your business and will be happy to discuss any questions you have regarding this agreement or the charges for our services. Our team looks forward to working with you to lessen the stress involved in preparing your taxes. We wish you a safe, healthy, and prosperous {{NEXT_YEAR}}!
 
@@ -42,7 +42,7 @@ As a reminder, related to certain data transmittal and data security considerati
 
 * <b>Note that the tax organizer requires similar information as prior years, but we do not require written details of certain W-2 wage or Form 1099 investment income or retirement income amounts. Please provide the supporting statements for these items and we will extract the needed information for the returns.</b>
 
-* <b>Please avoid sending any documents</b> containing social security numbers, account information, or personal data <b>BY EMAIL</b>. This is NOT the most secure method for transmitting information. Alternatively, documents may be uploaded to our portal, sent via mail or hand delivered to our office.
+* <b>Please avoid sending any documents</b> containing social security numbers, account information, or personal data <b>BY EMAIL</b>. This is NOT the most secure method for transmitting information. Documents may be uploaded to our portal, sent via mail or hand delivered to our office.
 
 * <font color="#c00000"><b>Effective September 30, 2025, sending CHECKS for tax payments/estimates is no longer the preferred method with the IRS. Although the IRS continues to accept checks, we should convert to electronic payment as soon as possible.</b></font> Paying online is proof of payment, SECURE, and gets recorded to your account immediately. <b>Federal Payments can be made at:</b> <a href="https://www.irs.gov/payments" color="#0078d4"><u>https://www.irs.gov/payments</u></a>. <b>Virginia Payments can be made at:</b> <a href="https://www.tax.virginia.gov/individual-income-tax-payment-options" color="#0078d4"><u>https://www.tax.virginia.gov/individual-income-tax-payment-options</u></a>. Additional states can be searched electronically or let us know and we can provide the information for alternative states.
 
@@ -59,7 +59,7 @@ Dear {{GREETING_NAME}},
 
 <b>Happy New Year!</b> We are delighted to continue to have you as our client and look forward to working with you to prepare your tax returns for the {{TAX_YEAR}} tax year.
 
-Included below are links to your tax questionnaire and your SharePoint site for document exchange and storage.
+<b>IMPORTANT - PLEASE REVIEW BEFORE SIGNING</b> The links below provide access to your personalized 2026 tax preparation documents and resources, including your Questionnaire, SharePoint folders, and Checklist.  Please take a moment to review these links before continuing.  Once you have completed the signing process, you will receive a fully executed copy of this agreement. Please download and save that copy in a convenient location, as it contains the links you will need throughout the tax preparation process.  You can return to your saved copy at any time to access your Questionnaire, upload tax documents to your SharePoint folders, and reference your Checklist.
 
 {% set ns = namespace(step=1) %}
 {% if SHAREPOINT_FOLDER_URL %}
@@ -78,7 +78,7 @@ As a reminder, related to certain data transmittal and data security considerati
 
 * <b>Note that we do not require written amounts for W-2 wage or Form 1099 investment income or retirement income amounts. Please provide the supporting statements for these items and we will extract the needed information for the returns.</b>
 
-* <b>Please avoid sending any documents</b> containing social security numbers, account information, or personal data <b>BY EMAIL</b>. This is NOT the most secure method for transmitting information. Alternatively, documents may be uploaded to our portal, sent via mail or hand delivered to our office.
+* <b>Please avoid sending any documents</b> containing social security numbers, account information, or personal data <b>BY EMAIL</b>. This is NOT the most secure method for transmitting information. Documents may be uploaded to our portal, sent via mail or hand delivered to our office.
 
 We appreciate your business and will be happy to discuss any questions you have regarding this agreement or the charges for our services. Our team looks forward to working with you to lessen the stress involved in preparing your taxes. We wish you a safe, healthy, and prosperous {{NEXT_YEAR}}!
 
