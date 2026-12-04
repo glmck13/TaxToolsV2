@@ -99,58 +99,38 @@ SUPPORTED_EXTS = (
 FAST_SKIP_BINARY_EXTS = {
     ".zip", ".rar", ".7z", ".tar", ".gz",
     ".qbo", ".qbb", ".qbw", ".qbm", ".qbx", ".nd", ".tlg", ".dsn", ".iif",
-    ".log", ".dmp", ".sds", ".pl9",
+    ".log", ".dmp", ".sds", ".pl9", ".db", ".ini",
     ".mp4", ".mov", ".avi", ".mkv", ".wmv", ".mp3", ".wav", ".m4a",
     ".exe", ".dmg", ".pkg", ".msi", ".app",
     ".lnk", ".reg", ".hpdata", ".url", ".gsheet", ".gdoc", ".gslides",
 }
 TAX_SOFTWARE_EXT_PATTERN = re.compile(r"^\.(?:tax|t)20\d{2}$", re.IGNORECASE)
 
-SKIP_FILENAMES = {
-    "tax checklist.xlsx",
-    ".ds_store",
-    "thumbs.db",
-    "desktop.ini",
-    "bu.pdf",
-    "summary.pdf",
-    "missing questionnaire.pdf",
-    "signed ta.pdf",
-}
-
 ARCHIVAL_WORKPAPER_PATTERN = re.compile(r"^_TA_Workpaper_Summary_20\d{2}\.html$", re.IGNORECASE)
 
 INTERNAL_FIRM_WORKPAPER_PATTERN = re.compile(
-    r"(?:^bu(?:\s+20\d{2})?\.pdf$"
+    r"(?:^bu(?:\s+(?:20)?\d{2})?(?:\s+updated)?$"
     r"|^bu\s+calculations\b"
+    r"|^summary$"
     r"|\bnot\s+needed\b"
     r"|\bworkpaper(?:s)?\b"
-    r"|\blead\s+sheet\b"
     r"|\bchecklist\b"
     r"|\borganizer\b"
-    r"|\brouting\s+sheet\b"
-    r"|\btransmittal\b"
-    r"|\bcover\s+letter\b"
-    r"|\bcover\s+sheet\b"
     r"|\bsummary\s+of\s+tax\s+return\b"
     r"|\btax\s+return\s+summary\b"
-    r"|\bclient\s+copy\b"
-    r"|\bpreparer\s+copy\b"
-    r"|\bgovernment\s+copy\b"
-    r"|\bfile\s+copy\b)",
+    r"|\bclient\s+copy\b)",
     re.IGNORECASE,
 )
 INTERNAL_INVOICE_PATTERN = re.compile(
-    r"^(?:invoice\s+\d+\b|tax\s+advisor\s+invoice\b)",
+    r"^(?:tax\s+advisor\s+)?invoice\s+\d+\b",
     re.IGNORECASE,
 )
 INTERNAL_AGREEMENT_PATTERN = re.compile(
-    r"(?:\b(?:tarrant|tarant|ta)\b.*\b(?:agreement|engag?ement)\b|"
-    r"\b(?:tax\s+services?|tax)\s+(?:agreement|engag?ement)\b|"
-    r"\bengagement\s+letter\b|"
-    r"\bsigned\s+(?:20\d{2}\s+)?(?:ta\s+)?tax\s+agreement\b|"
-    r"\btax\s+agreement\s+(?:20\d{2}\s+)?signed\b|"
-    r"^signed\s+ta\b|"
-    r"\b7216\s+consent\b)",
+    r"(?:\b(?:tarrant|tarant)\b.*\b(?:agreement|engag?ement)\b"
+    r"|\b(?:ta|tax(?:\s+services?)?)\s+(?:agreement|engag?ement)\b"
+    r"|\bengagement\s+letter\b"
+    r"|^signed\s+ta\b"
+    r"|\b7216\s+consent\b)",
     re.IGNORECASE,
 )
 INTERNAL_QUESTIONNAIRE_PATTERN = re.compile(
@@ -158,16 +138,12 @@ INTERNAL_QUESTIONNAIRE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-INTERNAL_CHECKLIST_PATTERN = re.compile(r"^checklist\s+for\b", re.IGNORECASE)
-
 PREPARED_RETURN_FILENAME_PATTERN = re.compile(
     r"(?:\b20\d{2}\s+(?:federal|state|us|[a-z]{2})?\s*tax\s+return\b"
     r"|\btax\s+return\s+20\d{2}\b"
     r"|\bform\s+1040\b"
-    r"|\b1040\s+(?:final|draft|copy|return)\b"
     r"|^(?:us|federal|[a-z]{2})\s+signature\s+form\s+for\b"
     r"|^complete\s+return\s+for\b"
-    r"|\b(?:form\s+)?8879\b"
     r"|\be\s*file\s+(?:authorization|signature|form)\b)",
     re.IGNORECASE,
 )
@@ -177,6 +153,7 @@ TAX_SOURCE_FORM_GUARD_PATTERN = re.compile(
     r"\b(?:1099|1098|w\s*2|consolidated|brokerage)\b",
     re.IGNORECASE,
 )
+K1_GUARD_PATTERN = re.compile(r"\bk\s*1\b", re.IGNORECASE)
 
 PRUNE_DIR_PREFIXES = (
     "previous year",
@@ -188,7 +165,8 @@ PRUNE_DIR_PREFIXES = (
     "draft",
     "final return",
     "tax return",
-    "agreements",
+    "agreements & invoices",
+    "agreements and invoices",
     "invoices",
     "_organized",
     ".",
@@ -677,8 +655,6 @@ def _normalize_tokens(name: str) -> str:
 def should_skip_filename(name: str, skip_internal_firm_docs: bool = True) -> bool:
     clean = _sanitize_display_path(name).strip()
     lower = clean.lower()
-    if lower in SKIP_FILENAMES:
-        return True
     if lower.startswith("~$") or lower.startswith("."):
         return True
     if ARCHIVAL_WORKPAPER_PATTERN.match(clean):
@@ -697,8 +673,10 @@ def should_skip_filename(name: str, skip_internal_firm_docs: bool = True) -> boo
             or INTERNAL_INVOICE_PATTERN.search(norm)
             or INTERNAL_AGREEMENT_PATTERN.search(norm)
             or INTERNAL_QUESTIONNAIRE_PATTERN.search(norm)
-            or INTERNAL_CHECKLIST_PATTERN.search(norm)
-            or PREPARED_RETURN_FILENAME_PATTERN.search(norm)
+            or (
+                PREPARED_RETURN_FILENAME_PATTERN.search(norm)
+                and not K1_GUARD_PATTERN.search(norm)
+            )
         ):
             return True
     return False
