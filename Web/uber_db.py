@@ -1,0 +1,958 @@
+#!/usr/bin/env python3
+"""
+uber_db.py - CLI inspect, diagnostic, & patch utility for uber_state.db.
+
+Inspection Subcommands:
+  summary                             High-level table counts, readiness breakdown, and workflow queue
+  schema [table]                      Print live SQLite DDL (tables & indexes) from sqlite_master
+  check                               Run PRAGMA integrity_check and foreign_key_check
+  list                                List all engaged clients for the target tax year
+  show <qbo_id> [--json]              Inspect full state (engaged, workflow, reconciliation, files, annotations)
+  recon <qbo_id> [--hide-ignored]     Pretty-print checklist & extra uploads reconciliation summary
+  files <qbo_id> [--json]             Inspect cached file_extractions for a client
+  annotations <qbo_id>                Inspect preparer_annotations for a client
+
+Patch & Maintenance Subcommands:
+  add-client <qbo_id>                 Manually enroll an engaged client (resolves from qbosp.csv unless overridden)
+  set-stage <qbo_id> <stage>          Update client_workflow.lifecycle_stage (and optional --preparer)
+  queue-refresh <qbo_id>              Flag client_workflow.refresh_pending = 1 for immediate daemon pickup
+  set-pa-flag <qbo_id> <0|1>          Set or clear client_workflow.pa_event_pending
+  clear-error [<qbo_id> | --all]      Clear client_workflow.last_error without resetting stage/cache
+  set-annotation <qbo_id> <item_key>  Create or update a preparer_annotations row
+  clear-annotation <qbo_id> <key>     Delete a preparer_annotations row (or --all for client)
+  reset-client <qbo_id>               Purge cached extractions & reconciliation, reset workflow to Intake + refresh
+  delete-client <qbo_id> --yes        Cascade-delete client from engaged_clients and all child tables
+  vacuum                              Checkpoint WAL and run VACUUM on uber_state.db
+  sql "<query>"                       Execute an ad-hoc read/write SQL statement (commits if write)
+"""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Optional
+
+import uber_env  # noqa: F401  # Ensures .env is loaded before resolving DB/year
+from uber_core import (
+    VALID_LIFECYCLE_STAGES,
+    VALID_MANUAL_STATUSES,
+    ensure_workflow_row,
+    get_engaged_client,
+    load_qbosp_mapping,
+    upsert_engaged_client,
+    utc_now_iso,
+)
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"[ERROR] {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def resolve_db_path(explicit: Optional[str]) -> Path:
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if not p.is_file():
+            die(f"--db file does not exist: {p}")
+        return p
+
+    env_db = os.environ.get("UBER_DB_PATH", "").strip()
+    if env_db:
+        p = Path(env_db).expanduser().resolve()
+        if not p.is_file():
+            die(f"UBER_DB_PATH does not exist: {p}")
+        return p
+
+    doc_root = os.environ.get("DOCUMENT_ROOT", "").strip()
+    if doc_root:
+        p = Path(doc_root).expanduser().resolve() / "etc" / "uber_state.db"
+        if not p.is_file():
+            die(f"Database not found at $DOCUMENT_ROOT/etc/uber_state.db: {p}")
+        return p
+
+    die("Cannot resolve database path. Pass --db, or set UBER_DB_PATH or DOCUMENT_ROOT.")
+    return Path()
+
+
+def resolve_tax_year(explicit: Optional[str]) -> str:
+    raw = (explicit or os.environ.get("DEFAULT_TAX_YEAR") or "").strip()
+    if not raw:
+        die("Cannot resolve tax year. Pass --year, or set DEFAULT_TAX_YEAR.")
+    if not re.fullmatch(r"20\d{2}", raw):
+        die(f"Invalid tax year '{raw}'. Expected 4-digit year (e.g., 2026).")
+    return raw
+
+
+def open_db(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 10000;")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def require_engaged(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> sqlite3.Row:
+    row = get_engaged_client(conn, qbo_id, tax_year)
+    if not row:
+        die(f"Client ({qbo_id}, {tax_year}) not found in engaged_clients.")
+    return row
+
+
+def _pretty_json(raw_text: str, indent: int = 2) -> str:
+    try:
+        return json.dumps(json.loads(raw_text), indent=indent)
+    except Exception:
+        return raw_text
+
+
+# =============================================================================
+# INSPECTION SUBCOMMANDS
+# =============================================================================
+def cmd_schema(conn: sqlite3.Connection, table: Optional[str]) -> None:
+    if table:
+        rows = conn.execute(
+            """
+            SELECT type, name, sql
+            FROM sqlite_master
+            WHERE sql IS NOT NULL
+              AND (name = ? OR tbl_name = ?)
+            ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name ASC;
+            """,
+            (table, table),
+        ).fetchall()
+        if not rows:
+            die(f"No table or object named '{table}' found in sqlite_master.")
+    else:
+        rows = conn.execute(
+            """
+            SELECT type, name, sql
+            FROM sqlite_master
+            WHERE sql IS NOT NULL
+              AND name NOT LIKE 'sqlite_%'
+            ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name ASC;
+            """
+        ).fetchall()
+
+    for idx, r in enumerate(rows):
+        if idx > 0:
+            print()
+        print(f"{r['sql'].rstrip()};")
+
+
+def cmd_check(conn: sqlite3.Connection, db_path: Path) -> None:
+    print(f"Checking database: {db_path}")
+    ic = conn.execute("PRAGMA integrity_check;").fetchall()
+    ic_vals = [r[0] for r in ic]
+    print(f"  integrity_check    : {', '.join(ic_vals)}")
+
+    fks = conn.execute("PRAGMA foreign_key_check;").fetchall()
+    print(f"  foreign_key_check  : {'ok (0 violations)' if not fks else f'{len(fks)} violation(s)'}")
+    for fk in fks:
+        print(f"    -> {dict(fk)}")
+
+    if ic_vals != ["ok"] or fks:
+        sys.exit(1)
+
+
+def cmd_summary(conn: sqlite3.Connection, db_path: Path, tax_year: str) -> None:
+    print(f"Database : {db_path}")
+    print(f"Tax Year : {tax_year}\n")
+
+    tables = [
+        ("engaged_clients", "WHERE tax_year = ?"),
+        ("file_extractions", "WHERE tax_year = ?"),
+        ("client_reconciliations", "WHERE tax_year = ?"),
+        ("client_workflow", "WHERE tax_year = ?"),
+        ("preparer_annotations", "WHERE tax_year = ?"),
+    ]
+    print("Table Row Counts:")
+    for tbl, where in tables:
+        cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} {where};", (tax_year,)).fetchone()[0]
+        print(f"  {tbl:<24} {cnt}")
+
+    print("\nReadiness Breakdown:")
+    tiers = conn.execute(
+        """
+        SELECT readiness_tier, COUNT(*) AS cnt
+        FROM client_reconciliations
+        WHERE tax_year = ?
+        GROUP BY readiness_tier
+        ORDER BY readiness_tier;
+        """,
+        (tax_year,),
+    ).fetchall()
+    if tiers:
+        for r in tiers:
+            print(f"  {r['readiness_tier']:<24} {r['cnt']}")
+    else:
+        print("  (none)")
+
+    print("\nLifecycle Stage Breakdown:")
+    stages = conn.execute(
+        """
+        SELECT lifecycle_stage, COUNT(*) AS cnt
+        FROM client_workflow
+        WHERE tax_year = ?
+        GROUP BY lifecycle_stage
+        ORDER BY lifecycle_stage;
+        """,
+        (tax_year,),
+    ).fetchall()
+    if stages:
+        for r in stages:
+            print(f"  {r['lifecycle_stage']:<24} {r['cnt']}")
+    else:
+        print("  (none)")
+
+    queued = conn.execute(
+        """
+        SELECT
+            SUM(CASE WHEN refresh_pending = 1 THEN 1 ELSE 0 END) AS ref_cnt,
+            SUM(CASE WHEN pa_event_pending = 1 THEN 1 ELSE 0 END) AS pa_cnt,
+            SUM(CASE WHEN last_error IS NOT NULL AND last_error != '' THEN 1 ELSE 0 END) AS err_cnt
+        FROM client_workflow
+        WHERE tax_year = ?;
+        """,
+        (tax_year,),
+    ).fetchone()
+    print("\nQueue & Errors:")
+    print(f"  refresh_pending          {queued['ref_cnt'] or 0}")
+    print(f"  pa_event_pending         {queued['pa_cnt'] or 0}")
+    print(f"  with last_error          {queued['err_cnt'] or 0}")
+
+
+def cmd_list(conn: sqlite3.Connection, tax_year: str) -> None:
+    rows = conn.execute(
+        """
+        SELECT
+            e.qbo_id,
+            e.client_name,
+            e.source_type,
+            COALESCE(w.lifecycle_stage, 'Missing_WF') AS lifecycle_stage,
+            COALESCE(r.readiness_tier, 'Unscanned') AS readiness_tier,
+            COALESCE(r.matched_count, 0) AS matched_count,
+            COALESCE(r.total_slots, 0) AS total_slots,
+            COALESCE(r.extra_uploads_count, 0) AS extra_uploads_count,
+            COALESCE(w.refresh_pending, 0) AS refresh_pending,
+            COALESCE(w.pa_event_pending, 0) AS pa_event_pending,
+            w.last_error
+        FROM engaged_clients e
+        LEFT JOIN client_workflow w
+          ON e.qbo_id = w.qbo_id AND e.tax_year = w.tax_year
+        LEFT JOIN client_reconciliations r
+          ON e.qbo_id = r.qbo_id AND e.tax_year = r.tax_year
+        WHERE e.tax_year = ?
+        ORDER BY CAST(e.qbo_id AS INTEGER) ASC, e.qbo_id ASC;
+        """,
+        (tax_year,),
+    ).fetchall()
+
+    if not rows:
+        print(f"No engaged clients found for tax year {tax_year}.")
+        return
+
+    header = (
+        f"{'QBO':<6} {'SRC':<6} {'STAGE':<15} {'READINESS':<15} "
+        f"{'SLOTS':<8} {'EXTRAS':<6} {'FLAGS':<7} CLIENT NAME"
+    )
+    print(header)
+    print("-" * len(header))
+    for r in rows:
+        slots_str = f"{r['matched_count']}/{r['total_slots']}"
+        flags = []
+        if r["refresh_pending"]:
+            flags.append("REF")
+        if r["pa_event_pending"]:
+            flags.append("PA")
+        if r["last_error"]:
+            flags.append("ERR")
+        flag_str = ",".join(flags) or "-"
+        print(
+            f"{r['qbo_id']:<6} {r['source_type']:<6} {r['lifecycle_stage']:<15} "
+            f"{r['readiness_tier']:<15} {slots_str:<8} {r['extra_uploads_count']:<6} "
+            f"{flag_str:<7} {r['client_name']}"
+        )
+
+
+def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bool) -> None:
+    engaged = require_engaged(conn, qbo_id, tax_year)
+    wf = conn.execute(
+        "SELECT * FROM client_workflow WHERE qbo_id = ? AND tax_year = ?;",
+        (qbo_id, tax_year),
+    ).fetchone()
+    rec = conn.execute(
+        "SELECT * FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?;",
+        (qbo_id, tax_year),
+    ).fetchone()
+    files = conn.execute(
+        """
+        SELECT rel_path, file_size, di_pages_billed, di_cost_usd, sp_unique_id, updated_at
+        FROM file_extractions
+        WHERE qbo_id = ? AND tax_year = ?
+        ORDER BY rel_path ASC;
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
+    annots = conn.execute(
+        """
+        SELECT item_key, is_verified, manual_status, preparer_note, updated_by, updated_at
+        FROM preparer_annotations
+        WHERE qbo_id = ? AND tax_year = ?
+        ORDER BY item_key ASC;
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
+
+    print("=== ENGAGED CLIENT ===")
+    for k in engaged.keys():
+        print(f"  {k:<22} {engaged[k]}")
+
+    print("\n=== WORKFLOW ===")
+    if wf:
+        for k in wf.keys():
+            print(f"  {k:<22} {wf[k]}")
+    else:
+        print("  (no client_workflow row)")
+
+    print("\n=== RECONCILIATION ===")
+    if rec:
+        for k in rec.keys():
+            if k == "reconciliation_json":
+                continue
+            print(f"  {k:<22} {rec[k]}")
+        if show_json and rec["reconciliation_json"]:
+            print("\n  --- reconciliation_json ---")
+            print(_pretty_json(rec["reconciliation_json"], indent=2))
+    else:
+        print("  (not yet reconciled)")
+
+    print(f"\n=== FILE EXTRACTIONS ({len(files)}) ===")
+    for f in files:
+        uid_flag = "UID:ok" if f["sp_unique_id"] else "UID:none"
+        print(
+            f"  {f['rel_path']}  ({f['file_size']:,}B, {f['di_pages_billed']}p, "
+            f"${f['di_cost_usd']:.4f}, {uid_flag})"
+        )
+
+    print(f"\n=== PREPARER ANNOTATIONS ({len(annots)}) ===")
+    for a in annots:
+        print(
+            f"  {a['item_key']} | verified={a['is_verified']} | "
+            f"override={a['manual_status']} | note={a['preparer_note']!r} ({a['updated_by']})"
+        )
+
+
+def cmd_recon(
+    conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_all_extras: bool = True
+) -> None:
+    engaged = require_engaged(conn, qbo_id, tax_year)
+    rec = conn.execute(
+        """
+        SELECT readiness_tier, blocker_count, matched_count, partial_count,
+               missing_count, total_slots, extra_uploads_count, completion_pct,
+               reconciliation_json, updated_at
+        FROM client_reconciliations
+        WHERE qbo_id = ? AND tax_year = ?;
+        """,
+        (qbo_id, tax_year),
+    ).fetchone()
+
+    if not rec:
+        print(f"({qbo_id}, {tax_year}) [{engaged['client_name']}] has not been reconciled yet.")
+        return
+
+    print(
+        f"CLIENT: {engaged['client_name']} (QBO {qbo_id}, TY {tax_year}) | "
+        f"TIER: {rec['readiness_tier']} | BLOCKERS: {rec['blocker_count']} | "
+        f"MATCHED: {rec['matched_count']}/{rec['total_slots']} ({rec['completion_pct']}%)"
+    )
+
+    try:
+        data = json.loads(rec["reconciliation_json"])
+    except Exception as exc:
+        die(f"Corrupt reconciliation_json for ({qbo_id}, {tax_year}): {exc}")
+        return
+
+    print("SUMMARY:", data.get("executive_summary") or "(none)", "\n")
+
+    for s in data.get("checklist_results", []):
+        text_preview = (s.get("checklist_text") or "")[:60]
+        print(
+            f"[{s.get('status')}] ({s.get('blocker_severity')}) "
+            f"Slot {s.get('slot_index')}: {text_preview}"
+        )
+        for mf in s.get("matched_files", []):
+            page_str = f"p.{mf['page']}" if mf.get("page") else "p.-"
+            print(f"    -> {mf.get('rel_path')} ({page_str}) | unique_id={mf.get('sp_unique_id')}")
+        if s.get("superseded_files"):
+            print(f"    Superseded: {[sf.get('rel_path') for sf in s['superseded_files']]}")
+        if s.get("mined_nuggets"):
+            print(f"    Nuggets: {s['mined_nuggets']}")
+
+    extras = data.get("extra_or_unmatched_uploads", [])
+    print(f"\nEXTRAS: {len(extras)}")
+    for e in extras:
+        bucket = e.get("preparer_bucket") or "Unknown"
+        if not show_all_extras and bucket == "Ignore_Admin":
+            continue
+        summary_preview = (e.get("detected_summary") or "")[:70]
+        print(f"  - [{bucket}] {e.get('file_path')} -> {summary_preview}")
+
+
+def cmd_files(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    pattern: Optional[str],
+    show_json: bool,
+) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    rows = conn.execute(
+        """
+        SELECT rel_path, extraction_version, file_size, sha256,
+               sp_unique_id, di_pages_billed, di_cost_usd, artifacts_json, updated_at
+        FROM file_extractions
+        WHERE qbo_id = ? AND tax_year = ?
+        ORDER BY rel_path ASC;
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
+
+    if pattern:
+        needle = pattern.lower()
+        rows = [r for r in rows if needle in r["rel_path"].lower()]
+
+    print(f"Cached file_extractions for ({qbo_id}, {tax_year}): {len(rows)} file(s)")
+    for r in rows:
+        uid_str = r["sp_unique_id"] or "(none)"
+        print(
+            f"\n  {r['rel_path']}\n"
+            f"    size={r['file_size']:,}B | pages={r['di_pages_billed']} | "
+            f"cost=${r['di_cost_usd']:.4f} | sha256={r['sha256'][:12]}... | uid={uid_str}"
+        )
+        if show_json:
+            print(_pretty_json(r["artifacts_json"], indent=4))
+
+
+def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    rows = conn.execute(
+        """
+        SELECT item_key, is_verified, manual_status, preparer_note, updated_by, updated_at
+        FROM preparer_annotations
+        WHERE qbo_id = ? AND tax_year = ?
+        ORDER BY item_key ASC;
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
+
+    if not rows:
+        print(f"No preparer_annotations found for ({qbo_id}, {tax_year}).")
+        return
+
+    print(f"Preparer annotations for ({qbo_id}, {tax_year}): {len(rows)} row(s)")
+    for a in rows:
+        print(
+            f"  {a['item_key']:<28} verified={a['is_verified']} | "
+            f"override={str(a['manual_status']):<20} | note={a['preparer_note']!r} "
+            f"[{a['updated_by']} @ {a['updated_at']}]"
+        )
+
+
+# =============================================================================
+# PATCH & MAINTENANCE SUBCOMMANDS
+# =============================================================================
+def cmd_add_client(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    name_override: Optional[str],
+    folder_override: Optional[str],
+) -> None:
+    client_name = (name_override or "").strip()
+    sp_folder = (folder_override or "").strip()
+
+    if not client_name or not sp_folder:
+        mapping = load_qbosp_mapping()
+        entry = mapping.get(qbo_id)
+        if not entry:
+            die(
+                f"QBO ID '{qbo_id}' not found in qbosp.csv. "
+                f"Supply both --name and --folder to enroll manually."
+            )
+        client_name = client_name or entry["qbo_name"]
+        sp_folder = sp_folder or entry["matched_sp_folder"]
+
+    now = utc_now_iso()
+    with conn:
+        inserted = upsert_engaged_client(
+            conn=conn,
+            qbo_id=qbo_id,
+            tax_year=tax_year,
+            client_name=client_name,
+            sp_folder=sp_folder,
+            source_type="manual",
+        )
+        conn.execute(
+            """
+            UPDATE client_workflow
+            SET refresh_pending = 1, refresh_requested_by = 'cli:add-client',
+                refresh_requested_at = ?, updated_at = ?
+            WHERE qbo_id = ? AND tax_year = ?;
+            """,
+            (now, now, qbo_id, tax_year),
+        )
+
+    action = "Inserted" if inserted else "Updated"
+    print(
+        f"[OK] {action} manual client ({qbo_id}, {tax_year}): "
+        f"name={client_name!r}, folder={sp_folder!r} (refresh_pending=1)"
+    )
+
+
+def cmd_set_stage(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    stage: str,
+    preparer: Optional[str],
+) -> None:
+    if stage not in VALID_LIFECYCLE_STAGES:
+        die(f"Invalid stage '{stage}'. Valid values: {', '.join(sorted(VALID_LIFECYCLE_STAGES))}")
+    require_engaged(conn, qbo_id, tax_year)
+
+    now = utc_now_iso()
+    with conn:
+        ensure_workflow_row(conn, qbo_id, tax_year)
+        if preparer is not None:
+            conn.execute(
+                """
+                UPDATE client_workflow
+                SET lifecycle_stage = ?, assigned_preparer = ?, updated_at = ?
+                WHERE qbo_id = ? AND tax_year = ?;
+                """,
+                (stage, preparer.strip() or None, now, qbo_id, tax_year),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE client_workflow
+                SET lifecycle_stage = ?, updated_at = ?
+                WHERE qbo_id = ? AND tax_year = ?;
+                """,
+                (stage, now, qbo_id, tax_year),
+            )
+    print(f"[OK] ({qbo_id}, {tax_year}) lifecycle_stage -> {stage}")
+
+
+def cmd_queue_refresh(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    now = utc_now_iso()
+    with conn:
+        ensure_workflow_row(conn, qbo_id, tax_year)
+        conn.execute(
+            """
+            UPDATE client_workflow
+            SET refresh_pending = 1,
+                refresh_requested_by = 'cli:queue-refresh',
+                refresh_requested_at = ?,
+                updated_at = ?
+            WHERE qbo_id = ? AND tax_year = ?;
+            """,
+            (now, now, qbo_id, tax_year),
+        )
+    print(f"[OK] Queued refresh_pending=1 for ({qbo_id}, {tax_year}).")
+
+
+def cmd_set_pa_flag(conn: sqlite3.Connection, qbo_id: str, tax_year: str, flag_val: int) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    now = utc_now_iso()
+    with conn:
+        ensure_workflow_row(conn, qbo_id, tax_year)
+        conn.execute(
+            """
+            UPDATE client_workflow
+            SET pa_event_pending = ?,
+                pa_last_event_at = CASE WHEN ? = 1 THEN ? ELSE pa_last_event_at END,
+                updated_at = ?
+            WHERE qbo_id = ? AND tax_year = ?;
+            """,
+            (flag_val, flag_val, now, now, qbo_id, tax_year),
+        )
+    print(f"[OK] ({qbo_id}, {tax_year}) pa_event_pending -> {flag_val}")
+
+
+def cmd_clear_error(
+    conn: sqlite3.Connection, qbo_id: Optional[str], tax_year: str, clear_all: bool
+) -> None:
+    if not clear_all and not qbo_id:
+        die("Specify <qbo_id> or pass --all.")
+    now = utc_now_iso()
+    with conn:
+        if clear_all:
+            cur = conn.execute(
+                """
+                UPDATE client_workflow
+                SET last_error = NULL, updated_at = ?
+                WHERE tax_year = ? AND last_error IS NOT NULL;
+                """,
+                (now, tax_year),
+            )
+            print(f"[OK] Cleared last_error on {cur.rowcount} client(s) for tax year {tax_year}.")
+        else:
+            assert qbo_id is not None
+            require_engaged(conn, qbo_id, tax_year)
+            conn.execute(
+                """
+                UPDATE client_workflow
+                SET last_error = NULL, updated_at = ?
+                WHERE qbo_id = ? AND tax_year = ?;
+                """,
+                (now, qbo_id, tax_year),
+            )
+            print(f"[OK] Cleared last_error for ({qbo_id}, {tax_year}).")
+
+
+def cmd_set_annotation(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    item_key: str,
+    verified: Optional[int],
+    status_override: Optional[str],
+    note: Optional[str],
+    actor: str,
+) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    if not (item_key.startswith("slot:") or item_key.startswith("extra:")):
+        die("item_key must start with 'slot:' (e.g. 'slot:0') or 'extra:' (e.g. 'extra:2026/foo.pdf').")
+
+    clean_status: Optional[str] = None
+    if status_override is not None:
+        if status_override.lower() in {"none", "clear", ""}:
+            clean_status = None
+        elif status_override in VALID_MANUAL_STATUSES:
+            clean_status = status_override
+        else:
+            die(
+                f"Invalid --status '{status_override}'. Valid values: "
+                f"{', '.join(sorted(VALID_MANUAL_STATUSES))} (or 'none' to clear)."
+            )
+
+    existing = conn.execute(
+        """
+        SELECT is_verified, manual_status, preparer_note
+        FROM preparer_annotations
+        WHERE qbo_id = ? AND tax_year = ? AND item_key = ?;
+        """,
+        (qbo_id, tax_year, item_key),
+    ).fetchone()
+
+    final_verified = (
+        verified if verified is not None else (int(existing["is_verified"]) if existing else 0)
+    )
+    final_status = (
+        clean_status
+        if status_override is not None
+        else (existing["manual_status"] if existing else None)
+    )
+    final_note = note if note is not None else (existing["preparer_note"] if existing else "")
+
+    now = utc_now_iso()
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO preparer_annotations
+                (qbo_id, tax_year, item_key, is_verified, manual_status, preparer_note, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
+                is_verified = excluded.is_verified,
+                manual_status = excluded.manual_status,
+                preparer_note = excluded.preparer_note,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at;
+            """,
+            (qbo_id, tax_year, item_key, final_verified, final_status, final_note, actor, now),
+        )
+    print(
+        f"[OK] Saved annotation ({qbo_id}, {tax_year}, {item_key!r}): "
+        f"verified={final_verified}, status={final_status}, note={final_note!r}"
+    )
+
+
+def cmd_clear_annotation(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    item_key: Optional[str],
+    clear_all: bool,
+) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    if not clear_all and not item_key:
+        die("Specify <item_key> or pass --all.")
+    with conn:
+        if clear_all:
+            cur = conn.execute(
+                "DELETE FROM preparer_annotations WHERE qbo_id = ? AND tax_year = ?;",
+                (qbo_id, tax_year),
+            )
+            print(f"[OK] Deleted {cur.rowcount} annotation(s) for ({qbo_id}, {tax_year}).")
+        else:
+            cur = conn.execute(
+                "DELETE FROM preparer_annotations WHERE qbo_id = ? AND tax_year = ? AND item_key = ?;",
+                (qbo_id, tax_year, item_key),
+            )
+            print(f"[OK] Deleted {cur.rowcount} row(s) for ({qbo_id}, {tax_year}, {item_key!r}).")
+
+
+def cmd_reset_client(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    now = utc_now_iso()
+    with conn:
+        del_files = conn.execute(
+            "DELETE FROM file_extractions WHERE qbo_id = ? AND tax_year = ?;",
+            (qbo_id, tax_year),
+        ).rowcount
+        del_rec = conn.execute(
+            "DELETE FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?;",
+            (qbo_id, tax_year),
+        ).rowcount
+        ensure_workflow_row(conn, qbo_id, tax_year)
+        conn.execute(
+            """
+            UPDATE client_workflow
+            SET lifecycle_stage = 'Intake',
+                refresh_pending = 1,
+                refresh_requested_by = 'cli:reset-client',
+                refresh_requested_at = ?,
+                last_error = NULL,
+                archived_rel_path = NULL,
+                archived_sp_unique_id = NULL,
+                archived_at = NULL,
+                archived_by = NULL,
+                updated_at = ?
+            WHERE qbo_id = ? AND tax_year = ?;
+            """,
+            (now, now, qbo_id, tax_year),
+        )
+    print(
+        f"[OK] Reset ({qbo_id}, {tax_year}): deleted {del_files} file_extractions and "
+        f"{del_rec} client_reconciliations; workflow reset to Intake + refresh_pending=1."
+    )
+
+
+def cmd_delete_client(conn: sqlite3.Connection, qbo_id: str, tax_year: str, confirmed: bool) -> None:
+    if not confirmed:
+        die("Refusing to delete client without --yes flag.")
+    engaged = require_engaged(conn, qbo_id, tax_year)
+    with conn:
+        conn.execute(
+            "DELETE FROM engaged_clients WHERE qbo_id = ? AND tax_year = ?;",
+            (qbo_id, tax_year),
+        )
+    print(
+        f"[OK] Cascade-deleted ({qbo_id}, {tax_year}) [{engaged['client_name']}] "
+        f"from engaged_clients and all child tables."
+    )
+
+
+def cmd_vacuum(conn: sqlite3.Connection, db_path: Path) -> None:
+    before_sz = db_path.stat().st_size
+    prev_iso = conn.isolation_level
+    conn.isolation_level = None  # VACUUM requires autocommit mode (outside transaction)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute("VACUUM;")
+    finally:
+        conn.isolation_level = prev_iso
+    after_sz = db_path.stat().st_size
+    print(f"[OK] Checkpointed WAL & vacuumed {db_path} ({before_sz:,}B -> {after_sz:,}B).")
+
+
+def cmd_sql(conn: sqlite3.Connection, query: str) -> None:
+    stmt = query.strip()
+    if not stmt:
+        die("Empty SQL query.")
+    with conn:
+        cur = conn.execute(stmt)
+        if cur.description is not None:
+            cols = [d[0] for d in cur.description]
+            rows = cur.fetchall()
+            print(" | ".join(cols))
+            print("-" * (len(" | ".join(cols))))
+            for r in rows:
+                print(" | ".join(str(r[c]) for c in cols))
+            print(f"\n({len(rows)} row(s))")
+        else:
+            print(f"[OK] Executed. Rows affected: {cur.rowcount}")
+
+
+# =============================================================================
+# CLI ENTRYPOINT
+# =============================================================================
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="CLI inspect, diagnostic, & patch utility for uber_state.db."
+    )
+    parser.add_argument("--db", help="Explicit path to uber_state.db (overrides UBER_DB_PATH)")
+    parser.add_argument("--year", help="Target 4-digit tax year (overrides DEFAULT_TAX_YEAR)")
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # Inspection
+    sub.add_parser("summary", help="Show table counts, readiness breakdown, and workflow queue")
+
+    p_schema = sub.add_parser("schema", help="Print live SQLite DDL from sqlite_master")
+    p_schema.add_argument("table", nargs="?", help="Optional table name to filter DDL")
+
+    sub.add_parser("check", help="Run PRAGMA integrity_check and foreign_key_check")
+    sub.add_parser("list", help="List all engaged clients for the target tax year")
+
+    p_show = sub.add_parser("show", help="Inspect full state for a single client")
+    p_show.add_argument("qbo_id", help="QBO Customer ID")
+    p_show.add_argument("--json", action="store_true", help="Pretty-print reconciliation_json")
+
+    p_recon = sub.add_parser(
+        "recon", help="Pretty-print checklist & extra uploads reconciliation summary"
+    )
+    p_recon.add_argument("qbo_id", help="QBO Customer ID")
+    p_recon.add_argument(
+        "--hide-ignored",
+        action="store_true",
+        help="Omit Ignore_Admin items from the EXTRAS list",
+    )
+
+    p_files = sub.add_parser("files", help="Inspect cached file_extractions for a client")
+    p_files.add_argument("qbo_id", help="QBO Customer ID")
+    p_files.add_argument("--filter", help="Substring filter on rel_path")
+    p_files.add_argument("--json", action="store_true", help="Pretty-print artifacts_json")
+
+    p_ann = sub.add_parser("annotations", help="Inspect preparer_annotations for a client")
+    p_ann.add_argument("qbo_id", help="QBO Customer ID")
+
+    # Patch & Maintenance
+    p_add = sub.add_parser("add-client", help="Manually enroll a client into engaged_clients")
+    p_add.add_argument("qbo_id", help="QBO Customer ID")
+    p_add.add_argument("--name", help="Override client_name (defaults to qbosp.csv)")
+    p_add.add_argument("--folder", help="Override sp_folder (defaults to qbosp.csv)")
+
+    p_stage = sub.add_parser("set-stage", help="Set client_workflow.lifecycle_stage")
+    p_stage.add_argument("qbo_id", help="QBO Customer ID")
+    p_stage.add_argument(
+        "stage",
+        choices=sorted(VALID_LIFECYCLE_STAGES),
+        help="Target lifecycle stage",
+    )
+    p_stage.add_argument("--preparer", help="Optional assigned_preparer initials/name")
+
+    p_q = sub.add_parser("queue-refresh", help="Flag client_workflow.refresh_pending = 1")
+    p_q.add_argument("qbo_id", help="QBO Customer ID")
+
+    p_pa = sub.add_parser("set-pa-flag", help="Set or clear client_workflow.pa_event_pending")
+    p_pa.add_argument("qbo_id", help="QBO Customer ID")
+    p_pa.add_argument("value", type=int, choices=[0, 1], help="0 or 1")
+
+    p_err = sub.add_parser("clear-error", help="Clear client_workflow.last_error")
+    p_err.add_argument("qbo_id", nargs="?", help="QBO Customer ID (omit if using --all)")
+    p_err.add_argument("--all", action="store_true", help="Clear errors for all clients in tax year")
+
+    p_set_ann = sub.add_parser("set-annotation", help="Create or update a preparer_annotations row")
+    p_set_ann.add_argument("qbo_id", help="QBO Customer ID")
+    p_set_ann.add_argument("item_key", help="Target key ('slot:<idx>' or 'extra:<rel_path>')")
+    p_set_ann.add_argument("--verified", type=int, choices=[0, 1], help="Set is_verified (0 or 1)")
+    p_set_ann.add_argument("--status", help="Set manual_status override (or 'none' to clear)")
+    p_set_ann.add_argument("--note", help="Set preparer_note text")
+    p_set_ann.add_argument("--actor", default="cli", help="Actor attribution (default: 'cli')")
+
+    p_clr_ann = sub.add_parser("clear-annotation", help="Delete preparer_annotations row(s)")
+    p_clr_ann.add_argument("qbo_id", help="QBO Customer ID")
+    p_clr_ann.add_argument("item_key", nargs="?", help="Target item_key (omit if using --all)")
+    p_clr_ann.add_argument("--all", action="store_true", help="Delete all annotations for this client")
+
+    p_reset = sub.add_parser(
+        "reset-client",
+        help="Purge cached extractions & reconciliation and re-queue for mining",
+    )
+    p_reset.add_argument("qbo_id", help="QBO Customer ID")
+
+    p_del = sub.add_parser("delete-client", help="Cascade-delete a client from all tables")
+    p_del.add_argument("qbo_id", help="QBO Customer ID")
+    p_del.add_argument("--yes", action="store_true", help="Confirm destructive deletion")
+
+    sub.add_parser("vacuum", help="Checkpoint WAL and run VACUUM")
+
+    p_sql = sub.add_parser("sql", help="Execute an ad-hoc SQL statement")
+    p_sql.add_argument("query", help="SQL query string")
+
+    args = parser.parse_args()
+    db_path = resolve_db_path(args.db)
+    conn = open_db(db_path)
+
+    try:
+        if args.cmd == "sql":
+            cmd_sql(conn, args.query)
+            return
+        if args.cmd == "schema":
+            cmd_schema(conn, args.table)
+            return
+        if args.cmd == "check":
+            cmd_check(conn, db_path)
+            return
+        if args.cmd == "vacuum":
+            cmd_vacuum(conn, db_path)
+            return
+
+        tax_year = resolve_tax_year(args.year)
+
+        if args.cmd == "summary":
+            cmd_summary(conn, db_path, tax_year)
+        elif args.cmd == "list":
+            cmd_list(conn, tax_year)
+        elif args.cmd == "show":
+            cmd_show(conn, str(args.qbo_id).strip(), tax_year, args.json)
+        elif args.cmd == "recon":
+            cmd_recon(
+                conn, str(args.qbo_id).strip(), tax_year, show_all_extras=not args.hide_ignored
+            )
+        elif args.cmd == "files":
+            cmd_files(conn, str(args.qbo_id).strip(), tax_year, args.filter, args.json)
+        elif args.cmd == "annotations":
+            cmd_annotations(conn, str(args.qbo_id).strip(), tax_year)
+        elif args.cmd == "add-client":
+            cmd_add_client(conn, str(args.qbo_id).strip(), tax_year, args.name, args.folder)
+        elif args.cmd == "set-stage":
+            cmd_set_stage(conn, str(args.qbo_id).strip(), tax_year, args.stage, args.preparer)
+        elif args.cmd == "queue-refresh":
+            cmd_queue_refresh(conn, str(args.qbo_id).strip(), tax_year)
+        elif args.cmd == "set-pa-flag":
+            cmd_set_pa_flag(conn, str(args.qbo_id).strip(), tax_year, args.value)
+        elif args.cmd == "clear-error":
+            q_id = str(args.qbo_id).strip() if args.qbo_id else None
+            cmd_clear_error(conn, q_id, tax_year, args.all)
+        elif args.cmd == "set-annotation":
+            cmd_set_annotation(
+                conn,
+                str(args.qbo_id).strip(),
+                tax_year,
+                args.item_key.strip(),
+                args.verified,
+                args.status,
+                args.note,
+                args.actor.strip() or "cli",
+            )
+        elif args.cmd == "clear-annotation":
+            key = args.item_key.strip() if args.item_key else None
+            cmd_clear_annotation(conn, str(args.qbo_id).strip(), tax_year, key, args.all)
+        elif args.cmd == "reset-client":
+            cmd_reset_client(conn, str(args.qbo_id).strip(), tax_year)
+        elif args.cmd == "delete-client":
+            cmd_delete_client(conn, str(args.qbo_id).strip(), tax_year, args.yes)
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()

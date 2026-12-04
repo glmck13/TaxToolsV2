@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""
+Single-Client "Uber View" API Endpoint.
+Method:   GET (?qbo_id=15&tax_year=2026)
+
+Requires an active row in `engaged_clients` for (qbo_id, tax_year) and merges:
+  1. Authoritative engaged client metadata (`engaged_clients`)
+  2. Latest AI reconciliation JSON (`client_reconciliations`, if scanned)
+  3. Immutable SharePoint `listItemUniqueId` URLs (`file_extractions` + `build_smart_sp_url`)
+  4. Human workflow flags (`client_workflow`)
+  5. Preparer verification checkmarks, manual overrides, and notes (`preparer_annotations`)
+"""
+
+import json
+import os
+import posixpath
+from typing import Dict, Optional
+from urllib.parse import quote, urlparse
+
+from uber_core import (
+    build_durable_sp_url,
+    connect_db,
+    evaluate_readiness,
+    get_cgi_query_params,
+    get_default_tax_year,
+    get_engaged_client,
+    send_error,
+    send_json,
+)
+
+# SharePoint site & document library defaults (overridable via environment)
+DEFAULT_SP_SITE_URL = "https://tarrantadvisors.sharepoint.com/sites/Company"
+DEFAULT_SP_LIB_NAME = "Shared Documents"
+
+
+def build_smart_sp_url(
+    sp_folder: str,
+    rel_path: str,
+    unique_id: Optional[str],
+    page: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Constructs a reliable SharePoint browser URL for both physical files and virtual
+    `.msg -> attachment` paths:
+      - Physical PDFs use durable WOPI `sourcedoc={GUID}#page=N`.
+      - Non-PDF Office/media files use durable WOPI `sourcedoc={GUID}` (without `#page=`).
+      - `.msg` containers (and items lacking a `unique_id`) use SharePoint's native
+        `AllItems.aspx?id=...&parent=...` viewer without `#page=`, preventing SharePoint's
+        folder redirect router from mangling `#page=N` into `2025#page`.
+    """
+    raw_path = (rel_path or "").strip()
+    container_path = raw_path.split(" -> ", 1)[0].strip().lstrip("/")
+    lower_container = container_path.lower()
+
+    is_msg = lower_container.endswith(".msg")
+    is_pdf = lower_container.endswith(".pdf")
+
+    # 1. Standard non-.msg files with a SharePoint listItemUniqueId
+    if unique_id and not is_msg:
+        safe_page = page if is_pdf else None
+        return build_durable_sp_url(unique_id, page=safe_page)
+
+    # 2. `.msg` containers (or fallback when unique_id is absent):
+    #    Open directly in SharePoint's native library/email previewer via AllItems.aspx
+    if not sp_folder or not container_path:
+        return build_durable_sp_url(unique_id, page=None) if unique_id else None
+
+    site_url = (
+        os.environ.get("SP_SITE_URL")
+        or os.environ.get("SP_WEB_URL")
+        or os.environ.get("SHAREPOINT_SITE_URL")
+        or DEFAULT_SP_SITE_URL
+    ).rstrip("/")
+    lib_name = (
+        os.environ.get("SP_DOC_LIB_NAME")
+        or os.environ.get("SHAREPOINT_DOC_LIB")
+        or DEFAULT_SP_LIB_NAME
+    ).strip("/")
+
+    parsed = urlparse(site_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    site_path = parsed.path.rstrip("/")  # e.g. "/sites/Company"
+
+    clean_folder = sp_folder.strip("/")
+    lib_root = f"{site_path}/{lib_name}"
+    file_server_rel = f"{lib_root}/{clean_folder}/{container_path}"
+    parent_server_rel = posixpath.dirname(file_server_rel)
+
+    encoded_id = quote(file_server_rel, safe="/")
+    encoded_parent = quote(parent_server_rel, safe="/")
+    return f"{origin}{lib_root}/Forms/AllItems.aspx?id={encoded_id}&parent={encoded_parent}"
+
+
+def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
+    """
+    Reusable builder shared by both `uberapp_client.py` (live JSON API)
+    and `uberapp_archive.py` (Phase 3 static HTML workpaper export).
+    Returns None if (qbo_id, tax_year) is not present in `engaged_clients`.
+    """
+    conn = connect_db()
+    try:
+        engaged_row = get_engaged_client(conn, qbo_id, tax_year)
+        if not engaged_row:
+            return None
+
+        wf_row = conn.execute(
+            """
+            SELECT
+                lifecycle_stage, assigned_preparer, refresh_pending,
+                refresh_requested_by, refresh_requested_at,
+                pa_event_pending, pa_last_event_at, last_error,
+                archived_rel_path, archived_sp_unique_id, archived_at, archived_by
+            FROM client_workflow
+            WHERE qbo_id = ? AND tax_year = ?
+            """,
+            (qbo_id, tax_year),
+        ).fetchone()
+
+        if not wf_row:
+            raise RuntimeError(
+                f"Data integrity violation: engaged_client ({qbo_id}, {tax_year}) is missing its client_workflow row."
+            )
+
+        recon_row = conn.execute(
+            """
+            SELECT
+                readiness_tier, blocker_count,
+                matched_count, partial_count, missing_count, total_slots,
+                extra_uploads_count, completion_pct, reconciliation_json,
+                last_client_upload_at, updated_at AS last_scanned_at
+            FROM client_reconciliations
+            WHERE qbo_id = ? AND tax_year = ?
+            """,
+            (qbo_id, tax_year),
+        ).fetchone()
+
+        file_rows = conn.execute(
+            """
+            SELECT rel_path, sp_unique_id
+            FROM file_extractions
+            WHERE qbo_id = ? AND tax_year = ?
+            """,
+            (qbo_id, tax_year),
+        ).fetchall()
+
+        ann_rows = conn.execute(
+            """
+            SELECT item_key, is_verified, manual_status, preparer_note, updated_by, updated_at
+            FROM preparer_annotations
+            WHERE qbo_id = ? AND tax_year = ?
+            """,
+            (qbo_id, tax_year),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    client_name = engaged_row["client_name"]
+    sp_folder = engaged_row["sp_folder"]
+
+    # Engaged client exists in pipeline, awaiting initial daemon scan
+    if not recon_row:
+        return {
+            "ok": True,
+            "qbo_id": qbo_id,
+            "tax_year": tax_year,
+            "client_name": client_name,
+            "sp_folder": sp_folder,
+            "not_scanned_yet": True,
+            "workflow": {
+                "readiness_tier": "Not_Scanned",
+                "lifecycle_stage": wf_row["lifecycle_stage"],
+                "assigned_preparer": wf_row["assigned_preparer"],
+                "refresh_pending": bool(wf_row["refresh_pending"]),
+                "refresh_requested_by": wf_row["refresh_requested_by"],
+                "refresh_requested_at": wf_row["refresh_requested_at"],
+                "pa_event_pending": bool(wf_row["pa_event_pending"]),
+                "last_scanned_at": None,
+                "last_client_upload_at": None,
+                "last_error": wf_row["last_error"],
+                "archived_rel_path": None,
+                "archived_sp_url": None,
+                "archived_at": None,
+                "archived_by": None,
+            },
+            "executive_summary": "This client has signed their engagement and is queued for initial SharePoint scanning. Click 'Request Re-Scan' to prioritize extraction on the next daemon cycle.",
+            "checklist_slots": [],
+            "extra_uploads": [],
+        }
+
+    uid_by_path: Dict[str, Optional[str]] = {
+        row["rel_path"]: row["sp_unique_id"] for row in file_rows if row["sp_unique_id"]
+    }
+    ann_by_key: Dict[str, dict] = {
+        row["item_key"]: {
+            "is_verified": bool(row["is_verified"]),
+            "manual_status": row["manual_status"],
+            "preparer_note": row["preparer_note"] or "",
+            "updated_by": row["updated_by"],
+            "updated_at": row["updated_at"],
+        }
+        for row in ann_rows
+    }
+
+    recon = json.loads(recon_row["reconciliation_json"])
+    merged_slots = []
+
+    for slot in recon.get("checklist_results") or []:
+        idx = int(slot["slot_index"])
+        ann = ann_by_key.get(
+            f"slot:{idx}",
+            {
+                "is_verified": False,
+                "manual_status": None,
+                "preparer_note": "",
+                "updated_by": None,
+                "updated_at": None,
+            },
+        )
+        ai_status = slot.get("status") or "Missing"
+        effective_status = ann["manual_status"] or ai_status
+
+        enriched_matched = []
+        for mf in slot.get("matched_files") or []:
+            rp = mf.get("rel_path") or ""
+            pg = mf.get("page")
+            container_rp = rp.split(" -> ", 1)[0].strip()
+            uid = (
+                mf.get("sp_unique_id")
+                or uid_by_path.get(rp)
+                or uid_by_path.get(container_rp)
+            )
+            enriched_matched.append(
+                {
+                    "rel_path": rp,
+                    "page": pg,
+                    "sp_unique_id": uid,
+                    "sp_url": build_smart_sp_url(sp_folder, rp, uid, page=pg),
+                }
+            )
+
+        enriched_superseded = []
+        for sup in slot.get("superseded_files") or []:
+            rp = sup.get("rel_path") or ""
+            container_rp = rp.split(" -> ", 1)[0].strip()
+            uid = (
+                sup.get("sp_unique_id")
+                or uid_by_path.get(rp)
+                or uid_by_path.get(container_rp)
+            )
+            enriched_superseded.append(
+                {
+                    "rel_path": rp,
+                    "sp_unique_id": uid,
+                    "sp_url": build_smart_sp_url(sp_folder, rp, uid),
+                }
+            )
+
+        merged_slots.append(
+            {
+                "slot_index": idx,
+                "expected_doc_type": slot.get("expected_doc_type") or "other",
+                "checklist_text": slot.get("checklist_text") or "",
+                "ai_status": ai_status,
+                "effective_status": effective_status,
+                "blocker_severity": slot.get("blocker_severity") or "Soft_Deduction",
+                "matched_files": enriched_matched,
+                "superseded_files": enriched_superseded,
+                "suggested_filename": slot.get("suggested_filename"),
+                "mined_nuggets": slot.get("mined_nuggets") or [],
+                "notes": slot.get("notes") or "",
+                "annotation": ann,
+            }
+        )
+
+    # Re-evaluate readiness dynamically so human `Waived_NA` overrides reflect immediately
+    effective_readiness, effective_blockers = evaluate_readiness(merged_slots)
+
+    merged_extras = []
+    for ex in recon.get("extra_or_unmatched_uploads") or []:
+        fp = ex.get("file_path") or ""
+        container_fp = fp.split(" -> ", 1)[0].strip()
+        uid = (
+            ex.get("sp_unique_id")
+            or uid_by_path.get(fp)
+            or uid_by_path.get(container_fp)
+        )
+        ann = ann_by_key.get(
+            f"extra:{fp}",
+            {
+                "is_verified": False,
+                "manual_status": None,
+                "preparer_note": "",
+                "updated_by": None,
+                "updated_at": None,
+            },
+        )
+        merged_extras.append(
+            {
+                "file_path": fp,
+                "preparer_bucket": ex.get("preparer_bucket") or "Tax_Supporting",
+                "detected_summary": ex.get("detected_summary") or "",
+                "suggested_filename": ex.get("suggested_filename") or fp,
+                "flag": ex.get("flag"),
+                "sp_unique_id": uid,
+                "sp_url": build_smart_sp_url(sp_folder, fp, uid),
+                "mined_nuggets": ex.get("mined_nuggets") or [],
+                "annotation": ann,
+            }
+        )
+
+    archived_uid = wf_row["archived_sp_unique_id"]
+
+    return {
+        "ok": True,
+        "qbo_id": qbo_id,
+        "tax_year": tax_year,
+        "client_name": client_name,
+        "sp_folder": sp_folder,
+        "not_scanned_yet": False,
+        "workflow": {
+            "readiness_tier": effective_readiness,
+            "blocker_count": effective_blockers,
+            "lifecycle_stage": wf_row["lifecycle_stage"],
+            "assigned_preparer": wf_row["assigned_preparer"],
+            "refresh_pending": bool(wf_row["refresh_pending"]),
+            "refresh_requested_by": wf_row["refresh_requested_by"],
+            "refresh_requested_at": wf_row["refresh_requested_at"],
+            "pa_event_pending": bool(wf_row["pa_event_pending"]),
+            "last_scanned_at": recon_row["last_scanned_at"],
+            "last_client_upload_at": recon_row["last_client_upload_at"],
+            "last_error": wf_row["last_error"],
+            "archived_rel_path": wf_row["archived_rel_path"],
+            "archived_sp_url": build_durable_sp_url(archived_uid),
+            "archived_at": wf_row["archived_at"],
+            "archived_by": wf_row["archived_by"],
+        },
+        "executive_summary": recon.get("executive_summary") or "",
+        "checklist_slots": merged_slots,
+        "extra_uploads": merged_extras,
+    }
+
+
+def main() -> None:
+    method = os.environ.get("REQUEST_METHOD", "GET").upper()
+    if method != "GET":
+        send_error(f"Expected GET, got {method}", status_code=405)
+        return
+
+    params = get_cgi_query_params()
+    qbo_id = (params.get("qbo_id") or "").strip()
+    if not qbo_id:
+        send_error("Missing required query parameter 'qbo_id'.", status_code=400)
+        return
+
+    tax_year = str(params.get("tax_year") or get_default_tax_year()).strip()
+    payload = build_merged_client_payload(qbo_id, tax_year)
+    if payload is None:
+        send_error(
+            f"Client QBO ID '{qbo_id}' does not have an imported signed engagement for tax year {tax_year}.",
+            status_code=404,
+        )
+        return
+
+    send_json(payload, status_code=200)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        send_error(f"Unhandled server error: {exc}", status_code=500)
