@@ -573,3 +573,9 @@ textarea:focus {
     padding: 0;
   }
 }
+
+/* Hide QBO # column (2nd column) in the Triage Roster table */
+#rosterTable th:nth-child(2),
+#rosterTable td:nth-child(2) {
+  display: none;
+}
