@@ -652,44 +652,55 @@ def _normalize_tokens(name: str) -> str:
     return re.sub(r"[\s_\-]+", " ", stem).strip()
 
 
-def should_skip_filename(name: str, skip_internal_firm_docs: bool = True) -> bool:
+def is_os_temp_or_hidden_name(name: str) -> bool:
+    lower = _sanitize_display_path(name).strip().lower()
+    return lower.startswith("~$") or lower.startswith(".")
+
+
+def get_filename_skip_reason(name: str, skip_internal_firm_docs: bool = True) -> Optional[str]:
     clean = _sanitize_display_path(name).strip()
     lower = clean.lower()
-    if lower.startswith("~$") or lower.startswith("."):
-        return True
+    if is_os_temp_or_hidden_name(clean):
+        return "OS hidden/temp file"
     if ARCHIVAL_WORKPAPER_PATTERN.match(clean):
-        return True
+        return "Filtered: archival workpaper artifact"
     if skip_internal_firm_docs:
         if lower.startswith("111 ") or re.match(r"^log[\s_\-].*\.xlsx?$", lower):
-            return True
+            return "Filtered: internal firm log/workpaper"
         norm = _normalize_tokens(name)
-        is_8879 = bool(
-            FORM_8879_PATTERN.search(norm)
-            and not TAX_SOURCE_FORM_GUARD_PATTERN.search(norm)
-        )
-        if (
-            is_8879
-            or INTERNAL_FIRM_WORKPAPER_PATTERN.search(norm)
-            or INTERNAL_INVOICE_PATTERN.search(norm)
-            or INTERNAL_AGREEMENT_PATTERN.search(norm)
-            or INTERNAL_QUESTIONNAIRE_PATTERN.search(norm)
-            or (
-                PREPARED_RETURN_FILENAME_PATTERN.search(norm)
-                and not K1_GUARD_PATTERN.search(norm)
-            )
-        ):
-            return True
-    return False
+        if FORM_8879_PATTERN.search(norm) and not TAX_SOURCE_FORM_GUARD_PATTERN.search(norm):
+            return "Filtered: Form 8879 e-file authorization"
+        m_wp = INTERNAL_FIRM_WORKPAPER_PATTERN.search(norm)
+        if m_wp:
+            return f"Filtered: matched '{m_wp.group(0).strip().lower()}' rule"
+        if INTERNAL_INVOICE_PATTERN.search(norm):
+            return "Filtered: firm invoice"
+        if INTERNAL_AGREEMENT_PATTERN.search(norm):
+            return "Filtered: engagement/consent agreement"
+        if INTERNAL_QUESTIONNAIRE_PATTERN.search(norm):
+            return "Filtered: tax organizer/questionnaire"
+        if PREPARED_RETURN_FILENAME_PATTERN.search(norm) and not K1_GUARD_PATTERN.search(norm):
+            return "Filtered: prepared tax return / signature form"
+    return None
+
+
+def should_skip_filename(name: str, skip_internal_firm_docs: bool = True) -> bool:
+    return get_filename_skip_reason(name, skip_internal_firm_docs=skip_internal_firm_docs) is not None
+
+
+def get_subdir_prune_reason(dirname: str, target_year: str) -> Optional[str]:
+    lower = dirname.strip().lower()
+    for prefix in PRUNE_DIR_PREFIXES:
+        if lower.startswith(prefix):
+            return f"matched folder prefix '{prefix}'"
+    years_in_name = set(YEAR_TOKEN_PATTERN.findall(lower))
+    if years_in_name and str(target_year).strip() not in years_in_name:
+        return f"different tax year ({', '.join(sorted(years_in_name))})"
+    return None
 
 
 def should_prune_subdir(dirname: str, target_year: str) -> bool:
-    lower = dirname.strip().lower()
-    if lower.startswith(PRUNE_DIR_PREFIXES):
-        return True
-    years_in_name = set(YEAR_TOKEN_PATTERN.findall(lower))
-    if years_in_name and str(target_year).strip() not in years_in_name:
-        return True
-    return False
+    return get_subdir_prune_reason(dirname, target_year) is not None
 
 
 def discover_client_files(
@@ -700,8 +711,11 @@ def discover_client_files(
 ) -> List[dict]:
     """
     Discovers files in {sp_mount}/{sp_folder_name}/ (root non-recursive) and
-    {sp_mount}/{sp_folder_name}/{tax_year}/ (up to depth 4), and enriches each
+    {sp_mount}/{sp_folder_name}/{tax_year}/ (up to depth 6), and enriches each
     file with its immutable SharePoint `listItemUniqueId` via batch Graph calls.
+    Filtered files and pruned subdirectories are emitted as lightweight metadata
+    stubs (`skip_reason != None`) so they surface under `Ignore_Admin` without
+    reading file bytes or incurring OCR/LLM costs.
     """
     client_root = sp_mount / sp_folder_name
     if not client_root.is_dir():
@@ -725,23 +739,25 @@ def discover_client_files(
 
     try:
         for entry in sorted(os.scandir(client_root), key=lambda e: e.name.lower()):
-            if entry.is_file() and not should_skip_filename(entry.name):
-                stat = entry.stat()
-                clean_name = _sanitize_display_path(entry.name)
-                sp_uid, sp_did = _lookup_sp_ids(sp_folder_name, entry.name)
-                discovered.append(
-                    {
-                        "abs_path": Path(entry.path),
-                        "rel_path": f"[Root]/{clean_name}",
-                        "filename": clean_name,
-                        "ext": Path(entry.name).suffix.lower(),
-                        "size": stat.st_size,
-                        "mtime": datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
-                        "mtime_ts": stat.st_mtime,
-                        "sp_unique_id": sp_uid,
-                        "sp_drive_item_id": sp_did,
-                    }
-                )
+            if not entry.is_file() or is_os_temp_or_hidden_name(entry.name):
+                continue
+            stat = entry.stat()
+            clean_name = _sanitize_display_path(entry.name)
+            sp_uid, sp_did = _lookup_sp_ids(sp_folder_name, entry.name)
+            discovered.append(
+                {
+                    "abs_path": Path(entry.path),
+                    "rel_path": f"[Root]/{clean_name}",
+                    "filename": clean_name,
+                    "ext": Path(entry.name).suffix.lower(),
+                    "size": stat.st_size,
+                    "mtime": datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                    "mtime_ts": stat.st_mtime,
+                    "sp_unique_id": sp_uid,
+                    "sp_drive_item_id": sp_did,
+                    "skip_reason": get_filename_skip_reason(entry.name),
+                }
+            )
     except OSError as e:
         sys.stderr.write(f"  [WARN] Error scanning root '{client_root}': {e}\n")
 
@@ -752,15 +768,6 @@ def discover_client_files(
             rel_to_year = root_path.relative_to(year_root)
             depth = len(rel_to_year.parts)
 
-            dirs[:] = sorted(
-                [
-                    d
-                    for d in dirs
-                    if depth < 6 and not should_prune_subdir(d, tax_year)
-                ],
-                key=str.lower,
-            )
-
             rel_sub = "" if str(rel_to_year) == "." else str(rel_to_year)
             graph_dir = (
                 f"{sp_folder_name}/{tax_year}/{rel_sub}"
@@ -768,8 +775,49 @@ def discover_client_files(
                 else f"{sp_folder_name}/{tax_year}"
             )
 
+            kept_dirs = []
+            for d in sorted(dirs, key=str.lower):
+                if is_os_temp_or_hidden_name(d):
+                    continue
+                prune_reason = (
+                    "exceeded max folder depth (6)"
+                    if depth >= 6
+                    else get_subdir_prune_reason(d, tax_year)
+                )
+                if prune_reason:
+                    dir_path = root_path / d
+                    try:
+                        d_stat = dir_path.stat()
+                        d_mtime_ts = d_stat.st_mtime
+                        d_mtime = datetime.datetime.fromtimestamp(d_mtime_ts).strftime("%Y-%m-%d %H:%M")
+                    except OSError:
+                        d_mtime_ts = 0.0
+                        d_mtime = ""
+                    clean_dir = _sanitize_display_path(d)
+                    rel_dir_display = _sanitize_display_path(
+                        str(Path(str(tax_year)) / rel_to_year / d)
+                    ) + "/"
+                    sp_uid, sp_did = _lookup_sp_ids(graph_dir, d)
+                    discovered.append(
+                        {
+                            "abs_path": dir_path,
+                            "rel_path": rel_dir_display,
+                            "filename": f"{clean_dir}/",
+                            "ext": "",
+                            "size": 0,
+                            "mtime": d_mtime,
+                            "mtime_ts": d_mtime_ts,
+                            "sp_unique_id": sp_uid,
+                            "sp_drive_item_id": sp_did,
+                            "skip_reason": f"Filtered folder ({prune_reason})",
+                        }
+                    )
+                else:
+                    kept_dirs.append(d)
+            dirs[:] = kept_dirs
+
             for fname in sorted(files, key=str.lower):
-                if should_skip_filename(fname):
+                if is_os_temp_or_hidden_name(fname):
                     continue
                 full_path = root_path / fname
                 try:
@@ -790,6 +838,7 @@ def discover_client_files(
                             "mtime_ts": stat.st_mtime,
                             "sp_unique_id": sp_uid,
                             "sp_drive_item_id": sp_did,
+                            "skip_reason": get_filename_skip_reason(fname),
                         }
                     )
                 except OSError as e:
@@ -1666,6 +1715,20 @@ def process_file_worker(
     mtime = f_item["mtime"]
     sp_unique_id = f_item.get("sp_unique_id")
     sp_drive_item_id = f_item.get("sp_drive_item_id")
+    skip_reason = f_item.get("skip_reason")
+
+    if skip_reason:
+        stub = [
+            {
+                "file_path": rel_path,
+                "filename": filename,
+                "mtime": mtime,
+                "sp_unique_id": sp_unique_id,
+                "status": "FILTERED_SKIP",
+                "fallback_snippet": skip_reason,
+            }
+        ]
+        return stub, 0, 0, 0.0, "FILTERED_SKIP (0B read)", None
 
     if _is_fast_skip_extension(ext):
         status = "UNEXTRACTED_ZIP" if ext == ".zip" else "UNSUPPORTED_FORMAT"
@@ -2057,6 +2120,7 @@ def _promote_standalone_matches(
             promoted.append({"rel_path": rp, "page": pg, "sp_unique_id": uid})
     return promoted
 
+
 def validate_and_normalize_reconciliation(
     recon_dict: dict,
     checklist_items: List[dict],
@@ -2408,10 +2472,11 @@ def _partition_uploads_for_llm(
     sanitized_uploads: List[dict],
 ) -> Tuple[List[dict], List[Tuple[dict, str]]]:
     """
-    Separates deterministic non-actionable files (unsupported binaries, unextracted zips,
-    prior-year return copies, empty files, and exact same-name or email-embedded content
-    duplicates) BEFORE sending to Azure OpenAI so large folders (300+ files) reconcile
-    quickly without timing out. Uniquely named standalone files are always passed to OpenAI.
+    Separates deterministic non-actionable files (filtered firm/prior-year stubs,
+    unsupported binaries, unextracted zips, prior-year return copies, empty files,
+    and exact same-name or email-embedded content duplicates) BEFORE sending to
+    Azure OpenAI so large folders (300+ files) reconcile quickly without timing out.
+    Uniquely named standalone files are always passed to OpenAI.
     """
     llm_candidates: List[dict] = []
     pre_ignored: List[Tuple[dict, str]] = []
@@ -2422,6 +2487,10 @@ def _partition_uploads_for_llm(
         fp = (u.get("file_path") or "").strip()
         fname = u.get("filename") or Path(fp).name
         snip = (u.get("fallback_snippet") or "").strip()
+
+        if status == "FILTERED_SKIP":
+            pre_ignored.append((u, snip or "Filtered by rule"))
+            continue
 
         if status in {"UNSUPPORTED_FORMAT", "UNEXTRACTED_ZIP", "PRIOR_RETURN_COPY", "EMPTY_FILE"}:
             pre_ignored.append((u, f"Skipped ({status.lower().replace('_', ' ')})"))
@@ -2456,23 +2525,41 @@ def reconcile_with_openai(
     )
     llm_uploads, pre_ignored = _partition_uploads_for_llm(ordered_for_dedup)
 
-    compact_uploads = _format_uploads_compact(llm_uploads)
-    last_file_idx = len(llm_uploads) - 1
-    last_slot_idx = len(checklist["items"]) - 1
+    p_tokens = 0
+    c_tokens = 0
+    cached_tokens = 0
 
-    file_range_str = f"0..{last_file_idx}" if last_file_idx >= 0 else "NONE"
-    slot_range_str = (
-        f"0..{last_slot_idx}"
-        if last_slot_idx >= 0
-        else "NONE (new client with no ProConnect organizer; classify all uploads into extra_or_unmatched_uploads)"
-    )
+    if not llm_uploads:
+        raw_recon = {
+            "checklist_results": [],
+            "extra_or_unmatched_uploads": [],
+            "executive_summary": (
+                "No actionable tax documents uploaded yet."
+                if checklist["items"]
+                else "New client with no ProConnect checklist and no actionable documents uploaded yet."
+            ),
+        }
+        validated_dict = validate_and_normalize_reconciliation(
+            raw_recon, checklist["items"], llm_uploads, tax_year=tax_year
+        )
+    else:
+        compact_uploads = _format_uploads_compact(llm_uploads)
+        last_file_idx = len(llm_uploads) - 1
+        last_slot_idx = len(checklist["items"]) - 1
 
-    dynamic_max_tokens = min(
-        32768,
-        max(OPENAI_MAX_COMPLETION_TOKENS, (len(checklist["items"]) + len(llm_uploads)) * 160),
-    )
+        file_range_str = f"0..{last_file_idx}"
+        slot_range_str = (
+            f"0..{last_slot_idx}"
+            if last_slot_idx >= 0
+            else "NONE (new client with no ProConnect organizer; classify all uploads into extra_or_unmatched_uploads)"
+        )
 
-    user_prompt = f"""Tax Year: {tax_year}
+        dynamic_max_tokens = min(
+            32768,
+            max(OPENAI_MAX_COMPLETION_TOKENS, (len(checklist["items"]) + len(llm_uploads)) * 160),
+        )
+
+        user_prompt = f"""Tax Year: {tax_year}
 File index range: {file_range_str}
 Slot index range: {slot_range_str}
 
@@ -2482,35 +2569,35 @@ CHECKLIST ({tax_year}):
 UPLOADED ARTIFACTS (NO PII):
 {compact_uploads}"""
 
-    messages = [
-        {"role": "system", "content": RECONCILIATION_SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
+        messages = [
+            {"role": "system", "content": RECONCILIATION_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
 
-    completion = _parse_with_backoff(
-        oa_client=oa_client,
-        deployment_name=deployment_name,
-        messages=messages,
-        max_completion_tokens=dynamic_max_tokens,
-    )
+        completion = _parse_with_backoff(
+            oa_client=oa_client,
+            deployment_name=deployment_name,
+            messages=messages,
+            max_completion_tokens=dynamic_max_tokens,
+        )
 
-    message = completion.choices[0].message
-    if getattr(message, "refusal", None):
-        raise RuntimeError(f"Azure OpenAI refused request: {message.refusal}")
+        message = completion.choices[0].message
+        if getattr(message, "refusal", None):
+            raise RuntimeError(f"Azure OpenAI refused request: {message.refusal}")
 
-    parsed = message.parsed
-    if parsed is None:
-        raise RuntimeError("Azure OpenAI returned empty parsed response.")
+        parsed = message.parsed
+        if parsed is None:
+            raise RuntimeError("Azure OpenAI returned empty parsed response.")
 
-    usage = getattr(completion, "usage", None)
-    p_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
-    c_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
-    p_details = getattr(usage, "prompt_tokens_details", None)
-    cached_tokens = getattr(p_details, "cached_tokens", 0) if p_details else 0
+        usage = getattr(completion, "usage", None)
+        p_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+        c_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+        p_details = getattr(usage, "prompt_tokens_details", None)
+        cached_tokens = getattr(p_details, "cached_tokens", 0) if p_details else 0
 
-    validated_dict = validate_and_normalize_reconciliation(
-        parsed.model_dump(), checklist["items"], llm_uploads, tax_year=tax_year
-    )
+        validated_dict = validate_and_normalize_reconciliation(
+            parsed.model_dump(), checklist["items"], llm_uploads, tax_year=tax_year
+        )
 
     # Merge deterministic pre-filtered Ignore_Admin items back for 100% file accounting
     existing_extra_paths = {ex["file_path"] for ex in validated_dict["extra_or_unmatched_uploads"]}
@@ -2710,7 +2797,7 @@ def process_single_client(
         None
     ] * len(files)
 
-    print(f"  Client: {client_name} | Folder: {sp_folder} | Found {len(files)} file(s)")
+    print(f"  Client: {client_name} | Folder: {sp_folder} | Found {len(files)} item(s)")
 
     if files:
         workers = min(MAX_WORKERS, len(files))
@@ -2749,14 +2836,15 @@ def process_single_client(
         else:
             files_new += 1
 
-    active_paths = {f["rel_path"] for f in files}
+    active_paths = {f["rel_path"] for f in files if not f.get("skip_reason")}
     pruned_count = store.prune_deleted_files(qbo_id, tax_year, active_paths)
     if pruned_count:
         print(f"  Pruned {pruned_count} deleted file(s) from state cache.")
 
     last_upload_iso: Optional[str] = None
-    if files:
-        max_mtime = max(f["mtime_ts"] for f in files)
+    active_mtimes = [f["mtime_ts"] for f in files if not f.get("skip_reason") and f.get("mtime_ts", 0) > 0]
+    if active_mtimes:
+        max_mtime = max(active_mtimes)
         last_upload_iso = datetime.datetime.fromtimestamp(
             max_mtime, tz=datetime.timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
