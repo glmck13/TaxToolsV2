@@ -202,6 +202,26 @@ TAX_FORM_PAGE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+AUTO_PROMOTE_FORM_PATTERNS: List[Tuple[str, re.Pattern]] = [
+    ("W2", re.compile(r"\b(?:form\s*)?w-?2\b", re.IGNORECASE)),
+    ("SSA-1099", re.compile(r"\bssa-?1099\b", re.IGNORECASE)),
+    ("1099-INT", re.compile(r"\b1099-?int\b", re.IGNORECASE)),
+    ("1099-DIV", re.compile(r"\b1099-?div\b", re.IGNORECASE)),
+    ("1099-B", re.compile(r"\b1099-?b\b|consolidated\s+1099\b", re.IGNORECASE)),
+    ("1099-R", re.compile(r"\b1099-?r\b", re.IGNORECASE)),
+    ("1099-NEC", re.compile(r"\b1099-?nec\b", re.IGNORECASE)),
+    ("1099-MISC", re.compile(r"\b1099-?misc\b", re.IGNORECASE)),
+    ("1099-K", re.compile(r"\b1099-?k\b", re.IGNORECASE)),
+    ("1099-G", re.compile(r"\b1099-?g\b", re.IGNORECASE)),
+    ("1099-SA", re.compile(r"\b1099-?sa\b", re.IGNORECASE)),
+    ("1099-Q", re.compile(r"\b1099-?q\b", re.IGNORECASE)),
+    ("K-1", re.compile(r"\b(?:schedule\s*)?k-?1\b", re.IGNORECASE)),
+    ("1098-E", re.compile(r"\b1098-?e\b", re.IGNORECASE)),
+    ("1098-T", re.compile(r"\b1098-?t\b", re.IGNORECASE)),
+    ("1098", re.compile(r"\b(?:form\s*)?1098\b", re.IGNORECASE)),
+    ("1095-A", re.compile(r"\b1095-?a\b", re.IGNORECASE)),
+]
+
 DI_READ_COST_PER_PAGE = 0.0015
 
 
@@ -482,7 +502,9 @@ class MinerStateStore:
             if s.get("status") in ("Missing", "Wrong_Tax_Year", "Encrypted_Unreadable")
         )
         completion_pct = round((matched_cnt / total_cnt) * 100.0, 2) if total_cnt > 0 else 100.0
-        readiness_tier, blocker_count = evaluate_readiness(slots, extras)
+        readiness_tier, blocker_count = evaluate_readiness(
+            slots, extras, checklist_source=recon_dict.get("checklist_source") or ""
+        )
 
         with self.lock, self.conn:
             self.conn.execute(
@@ -597,24 +619,33 @@ def validate_environment() -> Tuple[Path, Path]:
 
 
 def load_client_checklist(
-    doc_root: Path, qbo_id: str, fallback_client_name: str = ""
+    doc_root: Path, qbo_id: str, client_name: str
 ) -> dict:
     checklist_path = doc_root / "checklists" / f"{qbo_id}.json"
     if not checklist_path.is_file():
         print(
-            f"  [INFO] No ProConnect checklist found at '{checklist_path}'; "
+            f"  [INFO] No checklist found at '{checklist_path}'; "
             f"running in discovery-only mode (0 checklist slots)."
         )
         return {
             "qbo_id": qbo_id,
-            "client_name": fallback_client_name or f"Customer {qbo_id}",
+            "client_name": client_name,
             "return_name": "",
             "has_checklist": False,
+            "checklist_source": "none",
+            "entity_type": "",
             "items": [],
         }
 
     with open(checklist_path, "r", encoding="utf-8") as f:
         data = json.load(f)
+
+    checklist_source = str(data.get("checklist_source") or "proconnect").strip().lower()
+    if checklist_source not in {"proconnect", "synthetic"}:
+        raise ValueError(
+            f"Invalid checklist_source {checklist_source!r} in '{checklist_path}'."
+        )
+    entity_type = str(data.get("entity_type") or "").strip().lower()
 
     raw_items = data.get("checklist", {}).get("sourceDocuments", [])
     filtered_items = []
@@ -632,9 +663,11 @@ def load_client_checklist(
 
     return {
         "qbo_id": qbo_id,
-        "client_name": data.get("client_name") or fallback_client_name or f"Customer {qbo_id}",
+        "client_name": data.get("client_name") or client_name,
         "return_name": data.get("return_name", ""),
         "has_checklist": True,
+        "checklist_source": checklist_source,
+        "entity_type": entity_type,
         "items": filtered_items,
     }
 
@@ -2121,6 +2154,33 @@ def _promote_standalone_matches(
     return promoted
 
 
+def _detect_core_tax_form_type(extra: dict) -> Optional[str]:
+    """
+    Returns the canonical form type (e.g. 'W2', '1099-INT', 'K-1', '1098') if an
+    unmatched Tax_Supporting upload has no warning/blocker flag and matches a core
+    tax document eligible for automatic upload-driven checklist slot promotion.
+    """
+    if (extra.get("preparer_bucket") or "").strip() != "Tax_Supporting":
+        return None
+    if extra.get("flag"):
+        return None
+
+    parts = [
+        str(extra.get("detected_summary") or ""),
+        str(extra.get("suggested_filename") or ""),
+        str(extra.get("file_path") or ""),
+    ]
+    for ng in extra.get("mined_nuggets") or []:
+        if isinstance(ng, dict):
+            parts.append(f"{ng.get('label', '')}: {ng.get('value', '')}")
+
+    haystack = " | ".join(parts)
+    for canonical_type, pattern in AUTO_PROMOTE_FORM_PATTERNS:
+        if pattern.search(haystack):
+            return canonical_type
+    return None
+
+
 def validate_and_normalize_reconciliation(
     recon_dict: dict,
     checklist_items: List[dict],
@@ -2133,6 +2193,8 @@ def validate_and_normalize_reconciliation(
       - Supports multi-file `matched_files` arrays per slot
       - Preserves `mined_nuggets`, `blocker_severity`, and `preparer_bucket`
       - Guarantees 100% file accounting across `checklist_results` and `extra_or_unmatched_uploads`
+      - Auto-promotes unmatched core tax forms (`W-2`, `1099-*`, `K-1`, `1098`, etc.) into
+        `Matched` checklist slots (`origin='auto_promoted'`)
     """
     raw_slots = recon_dict.get("checklist_results") or []
     by_index: Dict[int, dict] = {}
@@ -2166,6 +2228,7 @@ def validate_and_normalize_reconciliation(
                     "suggested_filename": None,
                     "mined_nuggets": [],
                     "notes": "No matching document found.",
+                    "origin": "organizer",
                 }
             )
             continue
@@ -2175,6 +2238,7 @@ def validate_and_normalize_reconciliation(
         slot["expected_doc_type"] = item["sourceDocumentType"]
         slot["checklist_text"] = item["text"]
         slot["blocker_severity"] = slot.get("blocker_severity") or "Soft_Deduction"
+        slot["origin"] = "organizer"
 
         matched_refs: List[dict] = []
         seen_slot_refs = set()
@@ -2383,6 +2447,37 @@ def validate_and_normalize_reconciliation(
                 "flag": auto_flag,
             }
         )
+
+    # Automatic Upload-Driven Promotion: elevate unmatched core tax forms into Matched slots
+    remaining_extras = []
+    for ex in deduped_extras:
+        detected_form = _detect_core_tax_form_type(ex)
+        if detected_form is not None:
+            summary_label = (ex.get("detected_summary") or Path(ex["file_path"]).name).strip()
+            normalized_slots.append(
+                {
+                    "slot_index": len(normalized_slots),
+                    "expected_doc_type": detected_form,
+                    "checklist_text": f"{summary_label} (Auto-Detected Upload)",
+                    "status": "Matched",
+                    "blocker_severity": "Soft_Deduction",
+                    "matched_files": [
+                        {
+                            "rel_path": ex["file_path"],
+                            "page": None,
+                            "sp_unique_id": ex.get("sp_unique_id"),
+                        }
+                    ],
+                    "superseded_files": [],
+                    "suggested_filename": ex.get("suggested_filename"),
+                    "mined_nuggets": list(ex.get("mined_nuggets") or []),
+                    "notes": f"Automatically promoted from uploaded {detected_form} document.",
+                    "origin": "auto_promoted",
+                }
+            )
+        else:
+            remaining_extras.append(ex)
+    deduped_extras = remaining_extras
 
     _deduplicate_suggested_filenames(normalized_slots, deduped_extras)
 
@@ -2773,7 +2868,7 @@ def process_single_client(
     client_name = engaged["client_name"]
 
     try:
-        checklist = load_client_checklist(doc_root, qbo_id, fallback_client_name=client_name)
+        checklist = load_client_checklist(doc_root, qbo_id, client_name=client_name)
         client_name = checklist["client_name"] or client_name
         files = discover_client_files(
             sp_mount=sp_mount,
@@ -2891,6 +2986,9 @@ def process_single_client(
                 store.clear_workflow_flags(qbo_id, tax_year, clear_pa=is_pa_sweep, error_msg=err_msg)
                 return
 
+    recon_dict["checklist_source"] = checklist.get("checklist_source", "proconnect")
+    recon_dict["entity_type"] = checklist.get("entity_type", "")
+
     readiness_tier = store.upsert_reconciliation(
         qbo_id=qbo_id,
         tax_year=tax_year,
@@ -2927,7 +3025,7 @@ def main() -> None:
         help="Optional explicit QBO Customer IDs (if omitted, processes queued refresh/PA flags)",
     )
     parser.add_argument(
-        "--tax-year",
+        "--year",
         default=None,
         help="Target tax year folder to scan (default: DEFAULT_TAX_YEAR)",
     )

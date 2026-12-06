@@ -26,7 +26,6 @@ from typing import List, Optional, Tuple
 from uber_core import (
     build_durable_sp_url,
     connect_db,
-    ensure_workflow_row,
     get_default_tax_year,
     get_doc_root,
     read_cgi_json_body,
@@ -84,6 +83,12 @@ def render_archival_workpaper_html(payload: dict, archived_by: str, archived_at:
     tax_year = payload["tax_year"]
     client_name = payload["client_name"]
     sp_folder = payload["sp_folder"]
+    checklist_source = payload.get("checklist_source")
+    checklist_title = (
+        "Standard Entity Checklist Reconciliation"
+        if checklist_source == "synthetic"
+        else "ProConnect Organizer Checklist Reconciliation"
+    )
     wf = payload.get("workflow") or {}
     slots = payload.get("checklist_slots") or []
     extras = payload.get("extra_uploads") or []
@@ -206,7 +211,7 @@ body {{ background: #ffffff; padding: 24px; }}
   </div>
 
   <div class="card" style="margin-bottom:20px;">
-    <h3>ProConnect Organizer Checklist Reconciliation ({len(slots)} Items)</h3>
+    <h3>{_esc(checklist_title)} ({len(slots)} Items)</h3>
     <table class="data-table">
       <thead>
         <tr>
@@ -387,7 +392,6 @@ def main() -> None:
     conn = connect_db()
     try:
         with conn:
-            ensure_workflow_row(conn, qbo_id, tax_year)
             conn.execute(
                 """
                 UPDATE client_workflow

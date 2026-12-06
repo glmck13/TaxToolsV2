@@ -8,7 +8,7 @@ Requires an active row in `engaged_clients` for (qbo_id, tax_year) and merges:
   2. Latest AI reconciliation JSON (`client_reconciliations`, if scanned)
   3. Immutable SharePoint `listItemUniqueId` URLs (`file_extractions` + `build_smart_sp_url`)
   4. Human workflow flags (`client_workflow`)
-  5. Preparer verification checkmarks, manual overrides, and notes (`preparer_annotations`)
+  5. Preparer verification checkmarks, manual overrides, notes, and promoted uploads (`preparer_annotations`)
 """
 
 import json
@@ -31,6 +31,7 @@ from uber_core import (
 # SharePoint site & document library defaults (overridable via environment)
 DEFAULT_SP_SITE_URL = "https://tarrantadvisors.sharepoint.com/sites/Company"
 DEFAULT_SP_LIB_NAME = "Shared Documents"
+PROMOTED_EXTRA_STATUSES = {"Matched"}
 
 
 def build_smart_sp_url(
@@ -65,17 +66,8 @@ def build_smart_sp_url(
     if not sp_folder or not container_path:
         return build_durable_sp_url(unique_id, page=None) if unique_id else None
 
-    site_url = (
-        os.environ.get("SP_SITE_URL")
-        or os.environ.get("SP_WEB_URL")
-        or os.environ.get("SHAREPOINT_SITE_URL")
-        or DEFAULT_SP_SITE_URL
-    ).rstrip("/")
-    lib_name = (
-        os.environ.get("SP_DOC_LIB_NAME")
-        or os.environ.get("SHAREPOINT_DOC_LIB")
-        or DEFAULT_SP_LIB_NAME
-    ).strip("/")
+    site_url = (os.environ.get("SP_SITE_URL") or DEFAULT_SP_SITE_URL).rstrip("/")
+    lib_name = (os.environ.get("SP_DOC_LIB_NAME") or DEFAULT_SP_LIB_NAME).strip("/")
 
     parsed = urlparse(site_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
@@ -165,6 +157,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             "tax_year": tax_year,
             "client_name": client_name,
             "sp_folder": sp_folder,
+            "checklist_source": "proconnect",
             "not_scanned_yet": True,
             "workflow": {
                 "readiness_tier": "Not_Scanned",
@@ -202,6 +195,8 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
     }
 
     recon = json.loads(recon_row["reconciliation_json"])
+    checklist_source = str(recon.get("checklist_source") or "").strip().lower()
+    default_origin = "synthetic" if checklist_source == "synthetic" else "proconnect"
     merged_slots = []
 
     for slot in recon.get("checklist_results") or []:
@@ -263,6 +258,8 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "ai_status": ai_status,
                 "effective_status": effective_status,
                 "blocker_severity": slot.get("blocker_severity") or "Soft_Deduction",
+                "origin": slot.get("origin") or default_origin,
+                "promoted_from_path": slot.get("promoted_from_path"),
                 "matched_files": enriched_matched,
                 "superseded_files": enriched_superseded,
                 "suggested_filename": slot.get("suggested_filename"),
@@ -271,9 +268,6 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "annotation": ann,
             }
         )
-
-    # Re-evaluate readiness dynamically so human `Waived_NA` overrides reflect immediately
-    effective_readiness, effective_blockers = evaluate_readiness(merged_slots)
 
     merged_extras = []
     for ex in recon.get("extra_or_unmatched_uploads") or []:
@@ -294,6 +288,39 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "updated_at": None,
             },
         )
+        sp_url = build_smart_sp_url(sp_folder, fp, uid)
+
+        if ann["manual_status"] in PROMOTED_EXTRA_STATUSES:
+            next_idx = (
+                max((int(s["slot_index"]) for s in merged_slots), default=-1) + 1
+            )
+            merged_slots.append(
+                {
+                    "slot_index": next_idx,
+                    "expected_doc_type": "other",
+                    "checklist_text": ex.get("detected_summary") or fp,
+                    "ai_status": "Matched",
+                    "effective_status": "Matched",
+                    "blocker_severity": "Soft_Deduction",
+                    "origin": "manual_promoted",
+                    "promoted_from_path": fp,
+                    "matched_files": [
+                        {
+                            "rel_path": fp,
+                            "page": None,
+                            "sp_unique_id": uid,
+                            "sp_url": sp_url,
+                        }
+                    ],
+                    "superseded_files": [],
+                    "suggested_filename": ex.get("suggested_filename") or fp,
+                    "mined_nuggets": ex.get("mined_nuggets") or [],
+                    "notes": f"Promoted from Additional Uploads by {ann['updated_by'] or 'Preparer'}.",
+                    "annotation": ann,
+                }
+            )
+            continue
+
         merged_extras.append(
             {
                 "file_path": fp,
@@ -302,11 +329,18 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "suggested_filename": ex.get("suggested_filename") or fp,
                 "flag": ex.get("flag"),
                 "sp_unique_id": uid,
-                "sp_url": build_smart_sp_url(sp_folder, fp, uid),
+                "sp_url": sp_url,
                 "mined_nuggets": ex.get("mined_nuggets") or [],
                 "annotation": ann,
             }
         )
+
+    # Re-evaluate readiness dynamically so human overrides & promoted uploads reflect immediately
+    effective_readiness, effective_blockers = evaluate_readiness(
+        merged_slots,
+        merged_extras,
+        checklist_source=checklist_source,
+    )
 
     archived_uid = wf_row["archived_sp_unique_id"]
 
@@ -316,6 +350,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
         "tax_year": tax_year,
         "client_name": client_name,
         "sp_folder": sp_folder,
+        "checklist_source": checklist_source,
         "not_scanned_yet": False,
         "workflow": {
             "readiness_tier": effective_readiness,

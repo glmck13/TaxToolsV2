@@ -5,15 +5,14 @@ Method:   POST
 
 Sets `refresh_pending = 1` in `client_workflow` for the requested (qbo_id, tax_year)
 and returns 202 Accepted immediately without spawning background processes.
-Rejects with 409 Conflict if the client is already locked in `Filed_Archived`.
+Rejects with 404 Not Found if the client has no imported signed engagement, or
+409 Conflict if the client is already locked in `Filed_Archived`.
 """
-
-import sys
 
 from uber_core import (
     connect_db,
-    ensure_workflow_row,
     get_default_tax_year,
+    get_engaged_client,
     read_cgi_json_body,
     sanitize_actor,
     send_error,
@@ -44,7 +43,13 @@ def main() -> None:
     conn = connect_db()
     try:
         with conn:
-            ensure_workflow_row(conn, qbo_id, tax_year)
+            if not get_engaged_client(conn, qbo_id, tax_year):
+                send_error(
+                    f"Client QBO ID '{qbo_id}' does not have an imported signed engagement for tax year {tax_year}.",
+                    status_code=404,
+                )
+                return
+
             row = conn.execute(
                 "SELECT lifecycle_stage FROM client_workflow WHERE qbo_id = ? AND tax_year = ?",
                 (qbo_id, tax_year),

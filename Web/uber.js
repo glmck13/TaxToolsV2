@@ -422,6 +422,15 @@
 
     const wf = c.workflow || {};
     const isArchived = wf.lifecycle_stage === "Filed_Archived";
+    const syntheticBadge =
+      c.checklist_source === "synthetic"
+        ? '<span>&bull;</span><span><span class="badge badge-muted">New Client Baseline</span></span>'
+        : "";
+
+    $("checklistSectionTitle").textContent =
+      c.checklist_source === "synthetic"
+        ? "Standard Entity Checklist"
+        : "ProConnect Organizer Checklist";
 
     $("clientTitle").textContent = `${c.client_name} (QBO #${c.qbo_id})`;
     $("clientMeta").innerHTML = `
@@ -432,6 +441,7 @@
           ? '<span class="badge badge-archived">Filed &amp; Archived</span>'
           : renderReadinessBadge(wf.readiness_tier, wf.blocker_count)
       }</span>
+      ${syntheticBadge}
       <span>&bull;</span>
       <span>Last Scanned: ${formatShortDate(wf.last_scanned_at)}</span>
       <span>&bull;</span>
@@ -524,8 +534,22 @@
     $("slotsTableBody").innerHTML = filtered
       .map((s) => {
         const ann = s.annotation || {};
-        const itemKey = `slot:${s.slot_index}`;
-        const isOverride = Boolean(ann.manual_status && ann.manual_status !== s.ai_status);
+        const isManualPromoted =
+          s.origin === "manual_promoted" && Boolean(s.promoted_from_path);
+        const itemKey = isManualPromoted
+          ? `extra:${s.promoted_from_path}`
+          : `slot:${s.slot_index}`;
+        const isOverride =
+          !isManualPromoted &&
+          Boolean(ann.manual_status && ann.manual_status !== s.ai_status);
+
+        const originTag =
+          s.origin === "auto_promoted"
+            ? '<div style="margin-top:4px;"><span class="badge badge-muted">Auto-Detected</span></div>'
+            : isManualPromoted
+            ? '<div style="margin-top:4px;"><span class="badge badge-startable">Promoted</span></div>'
+            : "";
+
         const blockerTag =
           s.blocker_severity === "Hard_Blocker" &&
           !["Matched", "Waived_NA"].includes(s.effective_status)
@@ -546,22 +570,28 @@
             )}:</strong> ${escapeHtml(ann.preparer_note)}</div>`
           : "";
 
+        const primaryControlHtml = isManualPromoted
+          ? `<button class="btn btn-sm demote-extra-btn" data-file-path="${escapeHtml(
+              s.promoted_from_path
+            )}" type="button">Remove from Checklist</button>`
+          : `<select class="slot-override-select" data-item-key="${escapeHtml(itemKey)}" style="font-size:11px;padding:3px 6px;">
+              <option value="">AI Status (${escapeHtml(s.ai_status)})</option>
+              <option value="Matched" ${ann.manual_status === "Matched" ? "selected" : ""}>Override: Matched</option>
+              <option value="Waived_NA" ${ann.manual_status === "Waived_NA" ? "selected" : ""}>Override: Waived / N/A</option>
+              <option value="Partial" ${ann.manual_status === "Partial" ? "selected" : ""}>Override: Partial</option>
+              <option value="Missing" ${ann.manual_status === "Missing" ? "selected" : ""}>Override: Missing</option>
+            </select>`;
+
         const controlsHtml = isArchived
           ? ""
           : `
             <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;" class="no-print">
-              <select class="slot-override-select" data-item-key="${escapeHtml(itemKey)}" style="font-size:11px;padding:3px 6px;">
-                <option value="">AI Status (${escapeHtml(s.ai_status)})</option>
-                <option value="Matched" ${ann.manual_status === "Matched" ? "selected" : ""}>Override: Matched</option>
-                <option value="Waived_NA" ${ann.manual_status === "Waived_NA" ? "selected" : ""}>Override: Waived / N/A</option>
-                <option value="Partial" ${ann.manual_status === "Partial" ? "selected" : ""}>Override: Partial</option>
-                <option value="Missing" ${ann.manual_status === "Missing" ? "selected" : ""}>Override: Missing</option>
-              </select>
+              ${primaryControlHtml}
               <button class="btn btn-sm toggle-note-btn" data-item-key="${escapeHtml(
                 itemKey
               )}" type="button">${ann.preparer_note ? "Edit Note" : "+ Note"}</button>
             </div>
-            <div class="inline-note-editor hidden no-print" id="note-editor-${escapeHtml(itemKey)}">
+            <div class="inline-note-editor hidden no-print">
               <textarea placeholder="Enter preparer workpaper note...">${escapeHtml(
                 ann.preparer_note || ""
               )}</textarea>
@@ -591,7 +621,10 @@
         return `
           <tr class="${ann.is_verified ? "row-verified" : ""}">
             <td>${Number(s.slot_index) + 1}</td>
-            <td><span class="doc-type-tag">${escapeHtml(s.expected_doc_type)}</span></td>
+            <td>
+              <span class="doc-type-tag">${escapeHtml(s.expected_doc_type)}</span>
+              ${originTag}
+            </td>
             <td>
               <div>${escapeHtml(s.checklist_text)}</div>
               ${renderNuggetsHtml(s.mined_nuggets)}
@@ -659,12 +692,15 @@
         const noteControls = isArchived
           ? ""
           : `
-            <div style="margin-top:6px;" class="no-print">
+            <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;" class="no-print">
+              <button class="btn btn-sm promote-extra-btn" data-file-path="${escapeHtml(
+                ex.file_path
+              )}" type="button">+ Promote to Checklist</button>
               <button class="btn btn-sm toggle-note-btn" data-item-key="${escapeHtml(
                 itemKey
               )}" type="button">${ann.preparer_note ? "Edit Note" : "+ Note"}</button>
             </div>
-            <div class="inline-note-editor hidden no-print" id="note-editor-${escapeHtml(itemKey)}">
+            <div class="inline-note-editor hidden no-print">
               <textarea placeholder="Enter preparer note for this upload...">${escapeHtml(
                 ann.preparer_note || ""
               )}</textarea>
@@ -712,9 +748,9 @@
   }
 
   // ===========================================================================
-  // MUTATION HANDLERS (ANNOTATE, REFRESH, ARCHIVE)
+  // MUTATION HANDLERS (ANNOTATE, PROMOTE/DEMOTE, REFRESH, ARCHIVE)
   // ===========================================================================
-  async function saveItemAnnotation(itemKey, patchObj) {
+  async function saveItemAnnotation(itemKey, patchObj, successMsg = "Saved workpaper annotation.") {
     const actor = requireActor();
     if (!actor || !state.activeClient) return;
 
@@ -725,7 +761,7 @@
         actor,
         item_update: { item_key: itemKey, ...patchObj },
       });
-      showToast("Saved workpaper annotation.");
+      showToast(successMsg);
       await openClientView(state.activeClient.qbo_id, false);
     } catch (err) {
       showToast(`Error: ${err.message}`);
@@ -920,13 +956,30 @@
     });
 
     $("clientView").addEventListener("click", (e) => {
-      if (e.target.classList.contains("toggle-note-btn")) {
-        const key = e.target.dataset.itemKey;
-        const editor = document.getElementById(`note-editor-${key}`);
+      if (e.target.classList.contains("promote-extra-btn")) {
+        const fp = e.target.dataset.filePath;
+        if (fp) {
+          saveItemAnnotation(
+            `extra:${fp}`,
+            { manual_status: "Matched" },
+            "Promoted document to checklist."
+          );
+        }
+      } else if (e.target.classList.contains("demote-extra-btn")) {
+        const fp = e.target.dataset.filePath;
+        if (fp) {
+          saveItemAnnotation(
+            `extra:${fp}`,
+            { manual_status: null },
+            "Returned document to Additional Uploads."
+          );
+        }
+      } else if (e.target.classList.contains("toggle-note-btn")) {
+        const editor = e.target.closest("td")?.querySelector(".inline-note-editor");
         if (editor) editor.classList.toggle("hidden");
       } else if (e.target.classList.contains("save-note-btn")) {
         const key = e.target.dataset.itemKey;
-        const editor = document.getElementById(`note-editor-${key}`);
+        const editor = e.target.closest("td")?.querySelector(".inline-note-editor");
         const noteText = editor ? editor.querySelector("textarea").value : "";
         saveItemAnnotation(key, { preparer_note: noteText });
       }

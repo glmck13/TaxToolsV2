@@ -8,8 +8,9 @@ Handles:
      and/or `assigned_preparer` (note: transitioning to `Filed_Archived` must go through
      `uberapp_archive.py` so the historical SharePoint HTML snapshot is generated).
   2. `item_update`: upserting `is_verified`, `manual_status`, and `preparer_note` in
-     `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>`, and
-     auto-promoting `Intake` -> `Ready_For_Prep` if an override clears all blockers.
+     `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>` (including
+     `manual_status='Matched'` / `null` to promote or demote extra uploads),
+     and auto-promoting `Intake` -> `Ready_For_Prep` if an override or promotion clears blockers.
 
 Requires non-empty `actor` initials/name for audit attribution and blocks edits with
 409 Conflict if `lifecycle_stage == 'Filed_Archived'`.
@@ -18,15 +19,15 @@ Requires non-empty `actor` initials/name for audit attribution and blocks edits 
 import json
 import re
 import sqlite3
-from typing import Dict
+from typing import Dict, Set
 
 from uber_core import (
     VALID_LIFECYCLE_STAGES,
     VALID_MANUAL_STATUSES,
     connect_db,
-    ensure_workflow_row,
     evaluate_readiness,
     get_default_tax_year,
+    get_engaged_client,
     read_cgi_json_body,
     sanitize_actor,
     send_error,
@@ -35,6 +36,7 @@ from uber_core import (
 )
 
 ITEM_KEY_PATTERN = re.compile(r"^(?:slot:\d+|extra:.+)$")
+PROMOTED_EXTRA_STATUS = "Matched"
 
 
 def _maybe_auto_promote_stage(
@@ -42,7 +44,8 @@ def _maybe_auto_promote_stage(
 ) -> bool:
     """
     Promotes `lifecycle_stage` from 'Intake' to 'Ready_For_Prep' if human
-    slot overrides bring the client's effective readiness to 'Ready' or 'Prep_Startable'.
+    slot overrides or manual extra-upload promotions bring the client's
+    effective readiness to 'Ready' or 'Prep_Startable'.
     """
     wf_row = conn.execute(
         "SELECT lifecycle_stage FROM client_workflow WHERE qbo_id = ? AND tax_year = ?",
@@ -62,26 +65,55 @@ def _maybe_auto_promote_stage(
         """
         SELECT item_key, manual_status
         FROM preparer_annotations
-        WHERE qbo_id = ? AND tax_year = ? AND manual_status IS NOT NULL AND item_key LIKE 'slot:%'
+        WHERE qbo_id = ? AND tax_year = ? AND manual_status IS NOT NULL
         """,
         (qbo_id, tax_year),
     ).fetchall()
 
-    overrides: Dict[int, str] = {}
+    slot_overrides: Dict[int, str] = {}
+    promoted_extras: Set[str] = set()
     for a in ann_rows:
-        try:
-            idx = int(a["item_key"].split(":", 1)[1])
-            overrides[idx] = a["manual_status"]
-        except (ValueError, IndexError):
-            continue
+        key = a["item_key"] or ""
+        ms = a["manual_status"]
+        if key.startswith("slot:"):
+            try:
+                idx = int(key.split(":", 1)[1])
+                slot_overrides[idx] = ms
+            except (ValueError, IndexError):
+                continue
+        elif key.startswith("extra:") and ms == PROMOTED_EXTRA_STATUS:
+            promoted_extras.add(key.split(":", 1)[1])
 
     recon = json.loads(recon_row["reconciliation_json"])
-    slots = recon.get("checklist_results") or []
+    checklist_source = str(recon.get("checklist_source") or "").strip().lower()
+    slots = [dict(s) for s in (recon.get("checklist_results") or [])]
     for s in slots:
         idx = int(s["slot_index"])
-        s["effective_status"] = overrides.get(idx) or s.get("status") or "Missing"
+        s["effective_status"] = slot_overrides.get(idx) or s.get("status") or "Missing"
 
-    tier, _ = evaluate_readiness(slots, recon.get("extra_or_unmatched_uploads"))
+    remaining_extras = []
+    for ex in recon.get("extra_or_unmatched_uploads") or []:
+        fp = ex.get("file_path") or ""
+        if fp in promoted_extras:
+            slots.append(
+                {
+                    "slot_index": len(slots),
+                    "expected_doc_type": "other",
+                    "checklist_text": ex.get("detected_summary") or fp,
+                    "status": "Matched",
+                    "effective_status": "Matched",
+                    "blocker_severity": "Soft_Deduction",
+                    "origin": "manual_promoted",
+                }
+            )
+        else:
+            remaining_extras.append(ex)
+
+    tier, _ = evaluate_readiness(
+        slots,
+        remaining_extras,
+        checklist_source=checklist_source,
+    )
     if tier in ("Ready", "Prep_Startable"):
         conn.execute(
             """
@@ -130,7 +162,13 @@ def main() -> None:
     conn = connect_db()
     try:
         with conn:
-            ensure_workflow_row(conn, qbo_id, tax_year)
+            if not get_engaged_client(conn, qbo_id, tax_year):
+                send_error(
+                    f"Client QBO ID '{qbo_id}' does not have an imported signed engagement for tax year {tax_year}.",
+                    status_code=404,
+                )
+                return
+
             wf_row = conn.execute(
                 "SELECT lifecycle_stage FROM client_workflow WHERE qbo_id = ? AND tax_year = ?",
                 (qbo_id, tax_year),
@@ -187,6 +225,8 @@ def main() -> None:
                     )
                     return
 
+                is_extra_key = item_key.startswith("extra:")
+
                 existing = conn.execute(
                     """
                     SELECT is_verified, manual_status, preparer_note
@@ -196,25 +236,37 @@ def main() -> None:
                     (qbo_id, tax_year, item_key),
                 ).fetchone()
 
-                if "is_verified" in item_update and item_update["is_verified"] is not None:
-                    is_verified = 1 if bool(item_update["is_verified"]) else 0
-                else:
-                    is_verified = int(existing["is_verified"]) if existing else 0
-
                 if "manual_status" in item_update:
                     raw_ms = item_update["manual_status"]
                     if raw_ms is None or str(raw_ms).strip() == "":
                         manual_status = None
                     else:
                         manual_status = str(raw_ms).strip()
-                        if manual_status not in VALID_MANUAL_STATUSES:
+                        allowed_statuses = (
+                            {PROMOTED_EXTRA_STATUS}
+                            if is_extra_key
+                            else VALID_MANUAL_STATUSES
+                        )
+                        if manual_status not in allowed_statuses:
                             send_error(
-                                f"Invalid manual_status '{manual_status}'.",
+                                f"Invalid manual_status '{manual_status}' for '{item_key}'.",
                                 status_code=400,
                             )
                             return
                 else:
                     manual_status = existing["manual_status"] if existing else None
+
+                if "is_verified" in item_update and item_update["is_verified"] is not None:
+                    is_verified = 1 if bool(item_update["is_verified"]) else 0
+                elif (
+                    is_extra_key
+                    and "manual_status" in item_update
+                    and manual_status == PROMOTED_EXTRA_STATUS
+                ):
+                    # Promoting an upload to the checklist marks it verified by default
+                    is_verified = 1
+                else:
+                    is_verified = int(existing["is_verified"]) if existing else 0
 
                 if "preparer_note" in item_update:
                     preparer_note = str(item_update["preparer_note"] or "").strip()[:2000]
@@ -246,7 +298,7 @@ def main() -> None:
                     ),
                 )
 
-                if not explicit_stage_set and "manual_status" in item_update and item_key.startswith("slot:"):
+                if not explicit_stage_set and "manual_status" in item_update:
                     auto_promoted = _maybe_auto_promote_stage(conn, qbo_id, tax_year, now_iso)
     finally:
         conn.close()

@@ -6,12 +6,12 @@ Method:   GET (?tax_year=2026)
 Drives the Phase 1 Triage Dashboard exclusively from `engaged_clients`
 (clients with signed engagements imported by `uber_ingest_engagements.py`),
 joined with `client_workflow`, `client_reconciliations`, and live
-`preparer_annotations` overrides.
+`preparer_annotations` overrides & promoted uploads.
 """
 
 import json
 import os
-from typing import Dict
+from typing import Dict, Set
 
 from uber_core import (
     connect_db,
@@ -22,6 +22,8 @@ from uber_core import (
     send_json,
     utc_now_iso,
 )
+
+PROMOTED_EXTRA_STATUSES = {"Matched"}
 
 
 def main() -> None:
@@ -72,7 +74,7 @@ def main() -> None:
             """
             SELECT qbo_id, item_key, manual_status
             FROM preparer_annotations
-            WHERE tax_year = ? AND manual_status IS NOT NULL AND item_key LIKE 'slot:%'
+            WHERE tax_year = ? AND manual_status IS NOT NULL
             """,
             (tax_year,),
         ).fetchall()
@@ -80,13 +82,19 @@ def main() -> None:
         conn.close()
 
     overrides_by_qbo: Dict[str, Dict[int, str]] = {}
+    promoted_by_qbo: Dict[str, Set[str]] = {}
     for a in ann_rows:
         qid = str(a["qbo_id"])
-        try:
-            slot_idx = int(a["item_key"].split(":", 1)[1])
-            overrides_by_qbo.setdefault(qid, {})[slot_idx] = a["manual_status"]
-        except (ValueError, IndexError):
-            continue
+        key = a["item_key"] or ""
+        ms = a["manual_status"]
+        if key.startswith("slot:"):
+            try:
+                slot_idx = int(key.split(":", 1)[1])
+                overrides_by_qbo.setdefault(qid, {})[slot_idx] = ms
+            except (ValueError, IndexError):
+                continue
+        elif key.startswith("extra:") and ms in PROMOTED_EXTRA_STATUSES:
+            promoted_by_qbo.setdefault(qid, set()).add(key.split(":", 1)[1])
 
     clients = []
     counts = {
@@ -109,36 +117,61 @@ def main() -> None:
         partial_cnt = int(row["partial_count"] or 0)
         missing_cnt = int(row["missing_count"] or 0)
         total_slots = int(row["total_slots"] or 0)
+        extra_uploads_cnt = int(row["extra_uploads_count"] or 0)
+        checklist_source = "proconnect"
 
-        # Dynamically merge preparer slot overrides so roster matches single-client view
+        recon = None
+        if is_scanned and row["reconciliation_json"]:
+            recon = json.loads(row["reconciliation_json"])
+            checklist_source = str(recon.get("checklist_source") or "").strip().lower()
+
+        # Dynamically merge preparer slot overrides and promoted extra uploads
         slot_overrides = overrides_by_qbo.get(qid)
-        if is_scanned and slot_overrides and row["reconciliation_json"]:
-            try:
-                recon = json.loads(row["reconciliation_json"])
-                slots = recon.get("checklist_results") or []
-                for s in slots:
-                    idx = int(s["slot_index"])
-                    if idx in slot_overrides:
-                        s["effective_status"] = slot_overrides[idx]
-                    else:
-                        s["effective_status"] = s.get("status") or "Missing"
+        promoted_extras = promoted_by_qbo.get(qid)
+        if recon is not None and (slot_overrides or promoted_extras):
+            slots = [dict(s) for s in (recon.get("checklist_results") or [])]
+            for s in slots:
+                idx = int(s["slot_index"])
+                if slot_overrides and idx in slot_overrides:
+                    s["effective_status"] = slot_overrides[idx]
+                else:
+                    s["effective_status"] = s.get("status") or "Missing"
 
-                tier, blocker_cnt = evaluate_readiness(
-                    slots, recon.get("extra_or_unmatched_uploads")
-                )
-                matched_cnt = sum(
-                    1 for s in slots if s["effective_status"] in ("Matched", "Waived_NA")
-                )
-                partial_cnt = sum(1 for s in slots if s["effective_status"] == "Partial")
-                missing_cnt = sum(
-                    1
-                    for s in slots
-                    if s["effective_status"]
-                    in ("Missing", "Wrong_Tax_Year", "Encrypted_Unreadable")
-                )
-            except Exception:
-                # Fallback to stored static counts if JSON is malformed
-                pass
+            remaining_extras = []
+            for ex in recon.get("extra_or_unmatched_uploads") or []:
+                fp = ex.get("file_path") or ""
+                if promoted_extras and fp in promoted_extras:
+                    slots.append(
+                        {
+                            "slot_index": len(slots),
+                            "expected_doc_type": "other",
+                            "checklist_text": ex.get("detected_summary") or fp,
+                            "status": "Matched",
+                            "effective_status": "Matched",
+                            "blocker_severity": "Soft_Deduction",
+                            "origin": "manual_promoted",
+                        }
+                    )
+                else:
+                    remaining_extras.append(ex)
+
+            tier, blocker_cnt = evaluate_readiness(
+                slots,
+                remaining_extras,
+                checklist_source=checklist_source,
+            )
+            total_slots = len(slots)
+            matched_cnt = sum(
+                1 for s in slots if s["effective_status"] in ("Matched", "Waived_NA")
+            )
+            partial_cnt = sum(1 for s in slots if s["effective_status"] == "Partial")
+            missing_cnt = sum(
+                1
+                for s in slots
+                if s["effective_status"]
+                in ("Missing", "Wrong_Tax_Year", "Encrypted_Unreadable")
+            )
+            extra_uploads_cnt = len(remaining_extras)
 
         ref_pend = bool(row["refresh_pending"])
         pa_pend = bool(row["pa_event_pending"])
@@ -165,6 +198,7 @@ def main() -> None:
                 "qbo_id": qid,
                 "client_name": row["client_name"],
                 "sp_folder": row["sp_folder"],
+                "checklist_source": checklist_source,
                 "readiness_tier": tier,
                 "lifecycle_stage": stage,
                 "assigned_preparer": row["assigned_preparer"],
@@ -172,7 +206,7 @@ def main() -> None:
                 "partial_count": partial_cnt,
                 "missing_count": missing_cnt,
                 "total_slots": total_slots,
-                "extra_uploads_count": int(row["extra_uploads_count"] or 0),
+                "extra_uploads_count": extra_uploads_cnt,
                 "completion_pct": completion_pct,
                 "blocker_count": blocker_cnt,
                 "refresh_pending": ref_pend,

@@ -55,6 +55,12 @@ VALID_SOURCE_TYPES = {
     "manual",
 }
 
+VALID_CHECKLIST_SOURCES = {
+    "proconnect",
+    "synthetic",
+    "none",
+}
+
 # Form types considered Hard Blockers if Missing/Partial/Wrong_Tax_Year/Encrypted_Unreadable
 HARD_BLOCKER_DOC_TYPES = {
     "w2",
@@ -266,21 +272,36 @@ class GraphSharePointResolver:
 # =============================================================================
 # DETERMINISTIC READINESS TIER EVALUATOR
 # =============================================================================
-def evaluate_readiness(checklist_results: List[dict], extra_uploads: Optional[List[dict]] = None) -> Tuple[str, int]:
+def evaluate_readiness(
+    checklist_results: List[dict],
+    extra_uploads: Optional[List[dict]],
+    checklist_source: str,
+) -> Tuple[str, int]:
     """
     Evaluates checklist_results to determine whether a TA preparer can begin work:
       - 'Ready':          0 unresolved slots (all Matched or Waived_NA)
-      - 'Prep_Startable': All Hard Blockers resolved, >= 1 slot matched, only Soft Deductions open
+      - 'Prep_Startable': All Hard Blockers resolved, >= 1 slot matched (or relevant
+                          supporting upload present for synthetic checklists), only
+                          Soft Deductions / synthetic baseline items open
       - 'Blocked':        >= 1 unresolved Hard Blocker (W-2, 1099-R/B/NEC/K/G, SSA-1099, K-1,
                           Schedule C/E, or any Partial preliminary statement), OR 0 slots matched
     Returns (readiness_tier, blocker_count).
     """
+    normalized_source = (checklist_source or "").strip().lower()
+    if normalized_source not in VALID_CHECKLIST_SOURCES:
+        raise ValueError(
+            f"Invalid checklist_source {checklist_source!r}. "
+            f"Expected one of {sorted(VALID_CHECKLIST_SOURCES)}."
+        )
+
+    is_synthetic = normalized_source == "synthetic"
+    relevant_uploads = [
+        ex for ex in (extra_uploads or [])
+        if (ex.get("effective_bucket") or ex.get("preparer_bucket"))
+        in ("Tax_Supporting", "Medical_Itemized")
+    ]
 
     if not checklist_results:
-        relevant_uploads = [
-            ex for ex in (extra_uploads or [])
-            if ex.get("preparer_bucket") in ("Tax_Supporting", "Medical_Itemized")
-        ]
         if relevant_uploads:
             return "Prep_Startable", 0
         return "Blocked", 0
@@ -295,21 +316,33 @@ def evaluate_readiness(checklist_results: List[dict], extra_uploads: Optional[Li
             matched_or_waived += 1
             continue
 
+        origin = (slot.get("origin") or "").strip().lower()
         doc_type = (slot.get("expected_doc_type") or "other").strip().lower()
         ai_severity = (slot.get("blocker_severity") or "").strip()
 
-        is_hard = (
-            status == "Partial"
-            or ai_severity == "Hard_Blocker"
-            or doc_type in HARD_BLOCKER_DOC_TYPES
-        )
+        if status == "Partial":
+            is_hard = True
+        elif is_synthetic or origin == "auto_promoted":
+            is_hard = False
+        else:
+            is_hard = (
+                ai_severity == "Hard_Blocker"
+                or doc_type in HARD_BLOCKER_DOC_TYPES
+            )
+
         if is_hard:
             hard_blockers += 1
         else:
             soft_open += 1
 
-    if hard_blockers > 0 or matched_or_waived == 0:
+    if hard_blockers > 0:
         return "Blocked", hard_blockers
+
+    if matched_or_waived == 0:
+        if is_synthetic and relevant_uploads:
+            return "Prep_Startable", 0
+        return "Blocked", 0
+
     if soft_open > 0:
         return "Prep_Startable", 0
     return "Ready", 0
@@ -480,6 +513,15 @@ def upsert_engaged_client(
         ON CONFLICT(qbo_id, tax_year) DO UPDATE SET
             client_name = excluded.client_name,
             sp_folder = excluded.sp_folder,
+            source_engagement_id = CASE
+                WHEN excluded.source_engagement_id <> '' THEN excluded.source_engagement_id
+                ELSE engaged_clients.source_engagement_id
+            END,
+            adobe_completed_at = CASE
+                WHEN excluded.adobe_completed_at <> '' AND excluded.adobe_completed_at <> 'manual_cli_override'
+                THEN excluded.adobe_completed_at
+                ELSE engaged_clients.adobe_completed_at
+            END,
             updated_at = excluded.updated_at
         """,
         (
