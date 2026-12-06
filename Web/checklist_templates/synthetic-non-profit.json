@@ -1,0 +1,48 @@
+{
+  "client_id": "",
+  "client_name": "",
+  "return_name": "",
+  "checklist_source": "synthetic",
+  "entity_type": "non_profit",
+  "checklist": {
+    "returnId": "synthetic-non-profit",
+    "sourceDocuments": [
+      {
+        "checked": false,
+        "order": 0,
+        "sourceDocumentType": "other",
+        "text": "Please upload the IRS 501(c) Determination Letter, Articles of Incorporation/Bylaws (if new or amended), and prior-year Form 990 series return."
+      },
+      {
+        "checked": false,
+        "order": 1,
+        "sourceDocumentType": "other",
+        "text": "Please upload the year-end Statement of Activities (Profit & Loss) and Statement of Financial Position (Balance Sheet) as of fiscal year-end."
+      },
+      {
+        "checked": false,
+        "order": 2,
+        "sourceDocumentType": "other",
+        "text": "Please upload a functional expense breakdown separating Program Services, Management & General, and Fundraising expenses."
+      },
+      {
+        "checked": false,
+        "order": 3,
+        "sourceDocumentType": "other",
+        "text": "Please upload year-end bank, investment, and brokerage statements (including any Form 1099-INT / 1099-DIV / 1099-B statements)."
+      },
+      {
+        "checked": false,
+        "order": 4,
+        "sourceDocumentType": "W2",
+        "text": "Please upload annual payroll summaries (Form W-3 / Form 941) and a list of current Officers, Directors, Trustees, and Key Employees with hours and compensation."
+      },
+      {
+        "checked": false,
+        "order": 5,
+        "sourceDocumentType": "other",
+        "text": "Please upload a schedule of major contributors/grantors (for Schedule B) and records of any unrelated business income (UBI), if applicable."
+      }
+    ]
+  }
+}

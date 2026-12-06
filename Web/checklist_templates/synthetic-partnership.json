@@ -1,0 +1,48 @@
+{
+  "client_id": "",
+  "client_name": "",
+  "return_name": "",
+  "checklist_source": "synthetic",
+  "entity_type": "partnership",
+  "checklist": {
+    "returnId": "synthetic-partnership",
+    "sourceDocuments": [
+      {
+        "checked": false,
+        "order": 0,
+        "sourceDocumentType": "other",
+        "text": "Please upload a complete copy of the prior-year Form 1065 Federal and State partnership returns (including Schedule K-1s and partner capital account schedules)."
+      },
+      {
+        "checked": false,
+        "order": 1,
+        "sourceDocumentType": "other",
+        "text": "Please upload the Operating Agreement (if new or amended) and a schedule of partner ownership percentages, capital contributions, and distributions."
+      },
+      {
+        "checked": false,
+        "order": 2,
+        "sourceDocumentType": "other",
+        "text": "Please upload the year-end Profit & Loss (Income Statement) and Balance Sheet as of December 31 (or confirm QuickBooks Online access is active)."
+      },
+      {
+        "checked": false,
+        "order": 3,
+        "sourceDocumentType": "other",
+        "text": "Please upload the year-end Trial Balance and General Ledger export for the tax year."
+      },
+      {
+        "checked": false,
+        "order": 4,
+        "sourceDocumentType": "other",
+        "text": "Please upload year-end (December 31) bank statements, credit card statements, and debt/loan statements for all entity accounts."
+      },
+      {
+        "checked": false,
+        "order": 5,
+        "sourceDocumentType": "other",
+        "text": "Please upload annual payroll reports (Form W-3 / Form 941), Form 1099-NEC filings issued to contractors, and fixed asset purchase or disposal records."
+      }
+    ]
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "client_id": "",
+  "client_name": "",
+  "return_name": "",
+  "checklist_source": "synthetic",
+  "entity_type": "individual",
+  "checklist": {
+    "returnId": "synthetic-individual",
+    "sourceDocuments": [
+      {
+        "checked": false,
+        "order": 0,
+        "sourceDocumentType": "other",
+        "text": "Please upload a complete copy of your prior-year Federal and State income tax returns."
+      },
+      {
+        "checked": false,
+        "order": 1,
+        "sourceDocumentType": "W2",
+        "text": "Please upload all Form W-2 Wage and Tax Statements for you (and your spouse, if filing jointly)."
+      },
+      {
+        "checked": false,
+        "order": 2,
+        "sourceDocumentType": "1099-INT",
+        "text": "Please upload all Form 1099-INT Interest Income statements from banks and credit unions."
+      },
+      {
+        "checked": false,
+        "order": 3,
+        "sourceDocumentType": "1099-DIV",
+        "text": "Please upload all Form 1099-DIV Dividend and Distributions statements."
+      },
+      {
+        "checked": false,
+        "order": 4,
+        "sourceDocumentType": "1099-B",
+        "text": "Please upload all consolidated brokerage statements and Form 1099-B Proceeds from Broker Transactions."
+      },
+      {
+        "checked": false,
+        "order": 5,
+        "sourceDocumentType": "1099-R",
+        "text": "Please upload all Form 1099-R retirement distributions and Form SSA-1099 Social Security benefit statements."
+      },
+      {
+        "checked": false,
+        "order": 6,
+        "sourceDocumentType": "1099-NEC",
+        "text": "Please upload all Form 1099-NEC / 1099-MISC / 1099-K statements and business or rental income and expense summaries (Schedule C / Schedule E), if applicable."
+      },
+      {
+        "checked": false,
+        "order": 7,
+        "sourceDocumentType": "other",
+        "text": "Please upload all Schedule K-1 forms received from partnerships, S corporations, estates, or trusts, if applicable."
+      },
+      {
+        "checked": false,
+        "order": 8,
+        "sourceDocumentType": "1098",
+        "text": "Please provide your Form 1098 mortgage interest statements and real estate property tax bills."
+      },
+      {
+        "checked": false,
+        "order": 9,
+        "sourceDocumentType": "other",
+        "text": "Please provide records of charitable contributions, medical expenses, Form 1098-T tuition, Form 1095-A health coverage, and estimated tax payments made."
+      }
+    ]
+  }
+}

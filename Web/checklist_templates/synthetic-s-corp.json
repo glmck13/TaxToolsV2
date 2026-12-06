@@ -1,0 +1,48 @@
+{
+  "client_id": "",
+  "client_name": "",
+  "return_name": "",
+  "checklist_source": "synthetic",
+  "entity_type": "s_corp",
+  "checklist": {
+    "returnId": "synthetic-s-corp",
+    "sourceDocuments": [
+      {
+        "checked": false,
+        "order": 0,
+        "sourceDocumentType": "other",
+        "text": "Please upload a complete copy of the prior-year Form 1120-S Federal and State S-Corporation tax returns (including Schedule K-1s and depreciation schedules)."
+      },
+      {
+        "checked": false,
+        "order": 1,
+        "sourceDocumentType": "other",
+        "text": "Please upload the year-end Profit & Loss (Income Statement) and Balance Sheet as of December 31 (or confirm QuickBooks Online access is active)."
+      },
+      {
+        "checked": false,
+        "order": 2,
+        "sourceDocumentType": "other",
+        "text": "Please upload the year-end Trial Balance and General Ledger export for the tax year."
+      },
+      {
+        "checked": false,
+        "order": 3,
+        "sourceDocumentType": "W2",
+        "text": "Please upload annual payroll summaries, Form W-3 / Form W-2s (specifically detailing shareholder/officer compensation), and quarterly Form 941 filings."
+      },
+      {
+        "checked": false,
+        "order": 4,
+        "sourceDocumentType": "other",
+        "text": "Please upload year-end (December 31) bank statements and credit card statements for all business accounts to verify balance sheet reconciliations."
+      },
+      {
+        "checked": false,
+        "order": 5,
+        "sourceDocumentType": "other",
+        "text": "Please upload details of any fixed asset purchases or disposals, shareholder loans or distributions, and state pass-through entity tax (PTET) payments made during the year."
+      }
+    ]
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "client_id": "",
+  "client_name": "",
+  "return_name": "",
+  "checklist_source": "synthetic",
+  "entity_type": "trust",
+  "checklist": {
+    "returnId": "synthetic-trust",
+    "sourceDocuments": [
+      {
+        "checked": false,
+        "order": 0,
+        "sourceDocumentType": "other",
+        "text": "Please upload the executed Trust Agreement, Last Will & Testament, Letters Testamentary / Certificate of Trust, and IRS EIN confirmation letter."
+      },
+      {
+        "checked": false,
+        "order": 1,
+        "sourceDocumentType": "other",
+        "text": "Please upload a copy of the prior-year Form 1041 Fiduciary Income Tax Return (if not an initial return)."
+      },
+      {
+        "checked": false,
+        "order": 2,
+        "sourceDocumentType": "other",
+        "text": "Please upload the fiduciary accounting ledger or summary of trust/estate receipts, expenses, and distributions through December 31."
+      },
+      {
+        "checked": false,
+        "order": 3,
+        "sourceDocumentType": "1099-INT",
+        "text": "Please upload all fiduciary Form 1099-INT, Form 1099-DIV, and consolidated Form 1099-B brokerage tax statements."
+      },
+      {
+        "checked": false,
+        "order": 4,
+        "sourceDocumentType": "other",
+        "text": "Please upload any Schedule K-1s, Form 1099-R, or rental/real estate income and expense records held by the trust or estate."
+      },
+      {
+        "checked": false,
+        "order": 5,
+        "sourceDocumentType": "other",
+        "text": "Please upload a schedule of beneficiary names, current mailing addresses, SSNs/TINs, and distribution amounts paid during the year."
+      }
+    ]
+  }
+}

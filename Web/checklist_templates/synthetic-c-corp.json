@@ -1,0 +1,48 @@
+{
+  "client_id": "",
+  "client_name": "",
+  "return_name": "",
+  "checklist_source": "synthetic",
+  "entity_type": "c_corp",
+  "checklist": {
+    "returnId": "synthetic-c-corp",
+    "sourceDocuments": [
+      {
+        "checked": false,
+        "order": 0,
+        "sourceDocumentType": "other",
+        "text": "Please upload a complete copy of the prior-year Form 1120 Federal and State corporate tax returns (including depreciation and carryforward schedules)."
+      },
+      {
+        "checked": false,
+        "order": 1,
+        "sourceDocumentType": "other",
+        "text": "Please upload the year-end Profit & Loss (Income Statement) and Balance Sheet as of December 31 (or confirm QuickBooks Online access is active)."
+      },
+      {
+        "checked": false,
+        "order": 2,
+        "sourceDocumentType": "other",
+        "text": "Please upload the year-end Trial Balance and General Ledger export for the tax year."
+      },
+      {
+        "checked": false,
+        "order": 3,
+        "sourceDocumentType": "W2",
+        "text": "Please upload annual payroll summaries, Form W-3 / Form W-2s (specifically detailing officer compensation), and quarterly Form 941 filings."
+      },
+      {
+        "checked": false,
+        "order": 4,
+        "sourceDocumentType": "other",
+        "text": "Please upload year-end (December 31) bank statements, credit card statements, and loan/note payable amortization schedules."
+      },
+      {
+        "checked": false,
+        "order": 5,
+        "sourceDocumentType": "other",
+        "text": "Please upload records of federal and state corporate estimated tax payments, dividend distributions (Form 1099-DIV), and fixed asset additions or disposals."
+      }
+    ]
+  }
+}
