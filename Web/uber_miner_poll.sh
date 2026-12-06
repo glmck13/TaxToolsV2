@@ -15,8 +15,8 @@ export DEFAULT_TAX_YEAR="2026"
 export SP_SITE_DOMAIN="tarrantadvisors.sharepoint.com"
 export SP_SITE_NAME="/sites/Company"
 export SP_SITE_URL="https://${SP_SITE_DOMAIN}${SP_SITE_NAME}"
-#SITE_ID=$(curl -s -H "Authorization: Bearer $TOKEN" "https://graph.microsoft.com/v1.0/sites/${SP_SITE_DOMAIN}:${SP_SITE_NAME}" | jq -r '.id')
-#SP_DRIVE_ID=$(curl -s -H "Authorization: Bearer $TOKEN" "https://graph.microsoft.com/v1.0/sites/${SITE_ID}/drives" | jq -r '.value[] | "\(.name): \(.id)"')
+#SITE_ID=$(curl -s -H "Authorization: Bearer $M365_GRAPH_TOKEN" "https://graph.microsoft.com/v1.0/sites/${SP_SITE_DOMAIN}:${SP_SITE_NAME}" | jq -r '.id')
+#SP_DRIVE_ID=$(curl -s -H "Authorization: Bearer $M365_GRAPH_TOKEN" "https://graph.microsoft.com/v1.0/sites/${SITE_ID}/drives" | jq -r '.value[] | "\(.name): \(.id)"')
 export SP_DRIVE_ID=""
 
 # Azure Document Intelligence (prebuilt-read OCR)
