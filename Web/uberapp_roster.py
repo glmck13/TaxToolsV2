@@ -5,25 +5,20 @@ Method:   GET (?tax_year=2026)
 
 Drives the Phase 1 Triage Dashboard exclusively from `engaged_clients`
 (clients with signed engagements imported by `uber_ingest_engagements.py`),
-joined with `client_workflow`, `client_reconciliations`, and live
-`preparer_annotations` overrides & promoted uploads.
+joined with `client_workflow` and materialized effective readiness metrics
+in `client_reconciliations`.
 """
 
-import json
 import os
-from typing import Dict, Set
 
 from uber_core import (
     connect_db,
-    evaluate_readiness,
     get_cgi_query_params,
     get_default_tax_year,
     send_error,
     send_json,
     utc_now_iso,
 )
-
-PROMOTED_EXTRA_STATUSES = {"Matched"}
 
 
 def main() -> None:
@@ -56,7 +51,10 @@ def main() -> None:
                 r.total_slots,
                 r.extra_uploads_count,
                 r.completion_pct,
-                r.reconciliation_json,
+                COALESCE(
+                    NULLIF(TRIM(json_extract(r.reconciliation_json, '$.checklist_source')), ''),
+                    'proconnect'
+                ) AS checklist_source,
                 r.last_client_upload_at,
                 r.updated_at AS last_scanned_at
             FROM engaged_clients e
@@ -69,32 +67,8 @@ def main() -> None:
             """,
             (tax_year,),
         ).fetchall()
-
-        ann_rows = conn.execute(
-            """
-            SELECT qbo_id, item_key, manual_status
-            FROM preparer_annotations
-            WHERE tax_year = ? AND manual_status IS NOT NULL
-            """,
-            (tax_year,),
-        ).fetchall()
     finally:
         conn.close()
-
-    overrides_by_qbo: Dict[str, Dict[int, str]] = {}
-    promoted_by_qbo: Dict[str, Set[str]] = {}
-    for a in ann_rows:
-        qid = str(a["qbo_id"])
-        key = a["item_key"] or ""
-        ms = a["manual_status"]
-        if key.startswith("slot:"):
-            try:
-                slot_idx = int(key.split(":", 1)[1])
-                overrides_by_qbo.setdefault(qid, {})[slot_idx] = ms
-            except (ValueError, IndexError):
-                continue
-        elif key.startswith("extra:") and ms in PROMOTED_EXTRA_STATUSES:
-            promoted_by_qbo.setdefault(qid, set()).add(key.split(":", 1)[1])
 
     clients = []
     counts = {
@@ -118,60 +92,12 @@ def main() -> None:
         missing_cnt = int(row["missing_count"] or 0)
         total_slots = int(row["total_slots"] or 0)
         extra_uploads_cnt = int(row["extra_uploads_count"] or 0)
-        checklist_source = "proconnect"
-
-        recon = None
-        if is_scanned and row["reconciliation_json"]:
-            recon = json.loads(row["reconciliation_json"])
-            checklist_source = str(recon.get("checklist_source") or "").strip().lower()
-
-        # Dynamically merge preparer slot overrides and promoted extra uploads
-        slot_overrides = overrides_by_qbo.get(qid)
-        promoted_extras = promoted_by_qbo.get(qid)
-        if recon is not None and (slot_overrides or promoted_extras):
-            slots = [dict(s) for s in (recon.get("checklist_results") or [])]
-            for s in slots:
-                idx = int(s["slot_index"])
-                if slot_overrides and idx in slot_overrides:
-                    s["effective_status"] = slot_overrides[idx]
-                else:
-                    s["effective_status"] = s.get("status") or "Missing"
-
-            remaining_extras = []
-            for ex in recon.get("extra_or_unmatched_uploads") or []:
-                fp = ex.get("file_path") or ""
-                if promoted_extras and fp in promoted_extras:
-                    slots.append(
-                        {
-                            "slot_index": len(slots),
-                            "expected_doc_type": "other",
-                            "checklist_text": ex.get("detected_summary") or fp,
-                            "status": "Matched",
-                            "effective_status": "Matched",
-                            "blocker_severity": "Soft_Deduction",
-                            "origin": "manual_promoted",
-                        }
-                    )
-                else:
-                    remaining_extras.append(ex)
-
-            tier, blocker_cnt = evaluate_readiness(
-                slots,
-                remaining_extras,
-                checklist_source=checklist_source,
-            )
-            total_slots = len(slots)
-            matched_cnt = sum(
-                1 for s in slots if s["effective_status"] in ("Matched", "Waived_NA")
-            )
-            partial_cnt = sum(1 for s in slots if s["effective_status"] == "Partial")
-            missing_cnt = sum(
-                1
-                for s in slots
-                if s["effective_status"]
-                in ("Missing", "Wrong_Tax_Year", "Encrypted_Unreadable")
-            )
-            extra_uploads_cnt = len(remaining_extras)
+        completion_pct = round(float(row["completion_pct"] or 0.0), 2) if is_scanned else 0.0
+        checklist_source = (
+            str(row["checklist_source"] or "proconnect").strip().lower()
+            if is_scanned
+            else "proconnect"
+        )
 
         ref_pend = bool(row["refresh_pending"])
         pa_pend = bool(row["pa_event_pending"])
@@ -190,8 +116,6 @@ def main() -> None:
 
         if ref_pend:
             counts["pending_refreshes"] += 1
-
-        completion_pct = round((matched_cnt / total_slots) * 100.0, 2) if total_slots > 0 else 0.0
 
         clients.append(
             {

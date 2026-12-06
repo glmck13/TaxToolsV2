@@ -56,6 +56,7 @@ from uber_core import (
     evaluate_readiness,
     get_default_tax_year,
     get_engaged_client,
+    recompute_effective_reconciliation_stats,
     utc_now_iso,
 )
 
@@ -546,6 +547,9 @@ class MinerStateStore:
                     now_iso,
                 ),
             )
+            effective = recompute_effective_reconciliation_stats(self.conn, qbo_id, tax_year)
+            if effective is not None:
+                readiness_tier, blocker_count = effective
             ensure_workflow_row(self.conn, qbo_id, tax_year)
             # Auto-promote Intake -> Ready_For_Prep when readiness becomes Ready/Prep_Startable
             if readiness_tier in ("Ready", "Prep_Startable"):
@@ -3052,7 +3056,7 @@ def main() -> None:
     args = parser.parse_args()
 
     doc_root, sp_mount = validate_environment()
-    tax_year = str(args.tax_year or get_default_tax_year()).strip()
+    tax_year = str(args.year or get_default_tax_year()).strip()
 
     conn = connect_db()
     store = MinerStateStore(conn)

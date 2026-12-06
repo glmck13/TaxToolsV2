@@ -10,25 +10,25 @@ Handles:
   2. `item_update`: upserting `is_verified`, `manual_status`, and `preparer_note` in
      `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>` (including
      `manual_status='Matched'` / `null` to promote or demote extra uploads),
-     and auto-promoting `Intake` -> `Ready_For_Prep` if an override or promotion clears blockers.
+     recomputing materialized `client_reconciliations` summary counts, and
+     auto-promoting `Intake` -> `Ready_For_Prep` if an override or promotion clears blockers.
 
 Requires non-empty `actor` initials/name for audit attribution and blocks edits with
 409 Conflict if `lifecycle_stage == 'Filed_Archived'`.
 """
 
-import json
 import re
 import sqlite3
-from typing import Dict, Set
 
 from uber_core import (
+    PROMOTED_EXTRA_STATUS,
     VALID_LIFECYCLE_STAGES,
     VALID_MANUAL_STATUSES,
     connect_db,
-    evaluate_readiness,
     get_default_tax_year,
     get_engaged_client,
     read_cgi_json_body,
+    recompute_effective_reconciliation_stats,
     sanitize_actor,
     send_error,
     send_json,
@@ -36,86 +36,28 @@ from uber_core import (
 )
 
 ITEM_KEY_PATTERN = re.compile(r"^(?:slot:\d+|extra:.+)$")
-PROMOTED_EXTRA_STATUS = "Matched"
 
 
-def _maybe_auto_promote_stage(
-    conn: sqlite3.Connection, qbo_id: str, tax_year: str, now_iso: str
+def _sync_effective_stats_and_stage(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    now_iso: str,
+    allow_stage_promote: bool,
 ) -> bool:
     """
-    Promotes `lifecycle_stage` from 'Intake' to 'Ready_For_Prep' if human
-    slot overrides or manual extra-upload promotions bring the client's
-    effective readiness to 'Ready' or 'Prep_Startable'.
+    Recomputes and persists materialized `client_reconciliations` summary counts
+    from `preparer_annotations`, and promotes `lifecycle_stage` from 'Intake' to
+    'Ready_For_Prep' if `allow_stage_promote` is True and effective readiness is
+    'Ready' or 'Prep_Startable'.
     """
-    wf_row = conn.execute(
-        "SELECT lifecycle_stage FROM client_workflow WHERE qbo_id = ? AND tax_year = ?",
-        (qbo_id, tax_year),
-    ).fetchone()
-    if not wf_row or wf_row["lifecycle_stage"] != "Intake":
+    result = recompute_effective_reconciliation_stats(conn, qbo_id, tax_year)
+    if result is None or not allow_stage_promote:
         return False
 
-    recon_row = conn.execute(
-        "SELECT reconciliation_json FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?",
-        (qbo_id, tax_year),
-    ).fetchone()
-    if not recon_row or not recon_row["reconciliation_json"]:
-        return False
-
-    ann_rows = conn.execute(
-        """
-        SELECT item_key, manual_status
-        FROM preparer_annotations
-        WHERE qbo_id = ? AND tax_year = ? AND manual_status IS NOT NULL
-        """,
-        (qbo_id, tax_year),
-    ).fetchall()
-
-    slot_overrides: Dict[int, str] = {}
-    promoted_extras: Set[str] = set()
-    for a in ann_rows:
-        key = a["item_key"] or ""
-        ms = a["manual_status"]
-        if key.startswith("slot:"):
-            try:
-                idx = int(key.split(":", 1)[1])
-                slot_overrides[idx] = ms
-            except (ValueError, IndexError):
-                continue
-        elif key.startswith("extra:") and ms == PROMOTED_EXTRA_STATUS:
-            promoted_extras.add(key.split(":", 1)[1])
-
-    recon = json.loads(recon_row["reconciliation_json"])
-    checklist_source = str(recon.get("checklist_source") or "").strip().lower()
-    slots = [dict(s) for s in (recon.get("checklist_results") or [])]
-    for s in slots:
-        idx = int(s["slot_index"])
-        s["effective_status"] = slot_overrides.get(idx) or s.get("status") or "Missing"
-
-    remaining_extras = []
-    for ex in recon.get("extra_or_unmatched_uploads") or []:
-        fp = ex.get("file_path") or ""
-        if fp in promoted_extras:
-            slots.append(
-                {
-                    "slot_index": len(slots),
-                    "expected_doc_type": "other",
-                    "checklist_text": ex.get("detected_summary") or fp,
-                    "status": "Matched",
-                    "effective_status": "Matched",
-                    "blocker_severity": "Soft_Deduction",
-                    "origin": "manual_promoted",
-                }
-            )
-        else:
-            remaining_extras.append(ex)
-
-    tier, _ = evaluate_readiness(
-        slots,
-        remaining_extras,
-        checklist_source=checklist_source,
-    )
+    tier, _ = result
     if tier in ("Ready", "Prep_Startable"):
-        conn.execute(
+        cur = conn.execute(
             """
             UPDATE client_workflow
             SET lifecycle_stage = 'Ready_For_Prep', updated_at = ?
@@ -123,7 +65,7 @@ def _maybe_auto_promote_stage(
             """,
             (now_iso, qbo_id, tax_year),
         )
-        return True
+        return cur.rowcount > 0
     return False
 
 
@@ -298,8 +240,14 @@ def main() -> None:
                     ),
                 )
 
-                if not explicit_stage_set and "manual_status" in item_update:
-                    auto_promoted = _maybe_auto_promote_stage(conn, qbo_id, tax_year, now_iso)
+                if "manual_status" in item_update:
+                    auto_promoted = _sync_effective_stats_and_stage(
+                        conn,
+                        qbo_id,
+                        tax_year,
+                        now_iso,
+                        allow_stage_promote=not explicit_stage_set,
+                    )
     finally:
         conn.close()
 

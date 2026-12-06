@@ -13,7 +13,8 @@ Inspection Subcommands:
   annotations <qbo_id>                Inspect preparer_annotations for a client
 
 Patch & Maintenance Subcommands:
-  add-client <qbo_id>                 Manually enroll an engaged client (resolves from qbosp.csv unless overridden)
+  init [--reset]                      Create uber_state.db and initialize schema (optional --reset wipes existing)
+  add-client <qbo_id> [<qbo_id> ...]  Manually enroll one or more engaged clients (resolves from qbosp.csv)
   set-stage <qbo_id> <stage>          Update client_workflow.lifecycle_stage (and optional --preparer)
   queue-refresh <qbo_id>              Flag client_workflow.refresh_pending = 1 for immediate daemon pickup
   set-pa-flag <qbo_id> <0|1>          Set or clear client_workflow.pa_event_pending
@@ -33,15 +34,17 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import uber_env  # noqa: F401  # Ensures .env is loaded before resolving DB/year
 from uber_core import (
     VALID_LIFECYCLE_STAGES,
     VALID_MANUAL_STATUSES,
+    connect_db,
     ensure_workflow_row,
     get_engaged_client,
     load_qbosp_mapping,
+    recompute_effective_reconciliation_stats,
     upsert_engaged_client,
     utc_now_iso,
 )
@@ -52,24 +55,24 @@ def die(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
-def resolve_db_path(explicit: Optional[str]) -> Path:
+def resolve_db_path(explicit: Optional[str], must_exist: bool = True) -> Path:
     if explicit:
         p = Path(explicit).expanduser().resolve()
-        if not p.is_file():
+        if must_exist and not p.is_file():
             die(f"--db file does not exist: {p}")
         return p
 
     env_db = os.environ.get("UBER_DB_PATH", "").strip()
     if env_db:
         p = Path(env_db).expanduser().resolve()
-        if not p.is_file():
+        if must_exist and not p.is_file():
             die(f"UBER_DB_PATH does not exist: {p}")
         return p
 
     doc_root = os.environ.get("DOCUMENT_ROOT", "").strip()
     if doc_root:
         p = Path(doc_root).expanduser().resolve() / "etc" / "uber_state.db"
-        if not p.is_file():
+        if must_exist and not p.is_file():
             die(f"Database not found at $DOCUMENT_ROOT/etc/uber_state.db: {p}")
         return p
 
@@ -465,52 +468,80 @@ def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Non
 # =============================================================================
 # PATCH & MAINTENANCE SUBCOMMANDS
 # =============================================================================
+def cmd_init(db_path: Path, reset: bool = False) -> None:
+    if reset:
+        for suffix in ("", "-wal", "-shm"):
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+    existed = db_path.is_file()
+    conn = connect_db(db_path)
+    conn.close()
+    action = "Initialized fresh" if not existed else "Verified/updated schema on"
+    print(f"[OK] {action} database: {db_path}")
+
+
 def cmd_add_client(
     conn: sqlite3.Connection,
-    qbo_id: str,
+    qbo_ids: List[str],
     tax_year: str,
     name_override: Optional[str],
     folder_override: Optional[str],
 ) -> None:
-    client_name = (name_override or "").strip()
-    sp_folder = (folder_override or "").strip()
+    clean_ids: List[str] = []
+    seen = set()
+    for raw in qbo_ids:
+        qid = raw.strip()
+        if qid and qid not in seen:
+            seen.add(qid)
+            clean_ids.append(qid)
 
-    if not client_name or not sp_folder:
-        mapping = load_qbosp_mapping()
-        entry = mapping.get(qbo_id)
-        if not entry:
-            die(
-                f"QBO ID '{qbo_id}' not found in qbosp.csv. "
-                f"Supply both --name and --folder to enroll manually."
-            )
-        client_name = client_name or entry["qbo_name"]
-        sp_folder = sp_folder or entry["matched_sp_folder"]
+    if not clean_ids:
+        die("At least one QBO ID is required.")
+    if len(clean_ids) > 1 and (name_override or folder_override):
+        die("--name and --folder overrides can only be used when adding a single QBO ID.")
+
+    mapping = load_qbosp_mapping() if (not name_override or not folder_override) else {}
+    resolved: List[Tuple[str, str, str]] = []
+    for qid in clean_ids:
+        client_name = (name_override or "").strip()
+        sp_folder = (folder_override or "").strip()
+        if not client_name or not sp_folder:
+            entry = mapping.get(qid)
+            if not entry:
+                die(
+                    f"QBO ID '{qid}' not found in qbosp.csv. "
+                    f"Supply both --name and --folder to enroll manually."
+                )
+            client_name = client_name or entry["qbo_name"]
+            sp_folder = sp_folder or entry["matched_sp_folder"]
+        resolved.append((qid, client_name, sp_folder))
 
     now = utc_now_iso()
     with conn:
-        inserted = upsert_engaged_client(
-            conn=conn,
-            qbo_id=qbo_id,
-            tax_year=tax_year,
-            client_name=client_name,
-            sp_folder=sp_folder,
-            source_type="manual",
-        )
-        conn.execute(
-            """
-            UPDATE client_workflow
-            SET refresh_pending = 1, refresh_requested_by = 'cli:add-client',
-                refresh_requested_at = ?, updated_at = ?
-            WHERE qbo_id = ? AND tax_year = ?;
-            """,
-            (now, now, qbo_id, tax_year),
-        )
-
-    action = "Inserted" if inserted else "Updated"
-    print(
-        f"[OK] {action} manual client ({qbo_id}, {tax_year}): "
-        f"name={client_name!r}, folder={sp_folder!r} (refresh_pending=1)"
-    )
+        for qid, client_name, sp_folder in resolved:
+            inserted = upsert_engaged_client(
+                conn=conn,
+                qbo_id=qid,
+                tax_year=tax_year,
+                client_name=client_name,
+                sp_folder=sp_folder,
+                source_type="manual",
+            )
+            conn.execute(
+                """
+                UPDATE client_workflow
+                SET refresh_pending = 1, refresh_requested_by = 'cli:add-client',
+                    refresh_requested_at = ?, updated_at = ?
+                WHERE qbo_id = ? AND tax_year = ?;
+                """,
+                (now, now, qid, tax_year),
+            )
+            action = "Inserted" if inserted else "Updated"
+            print(
+                f"[OK] {action} manual client ({qid}, {tax_year}): "
+                f"name={client_name!r}, folder={sp_folder!r} (refresh_pending=1)"
+            )
 
 
 def cmd_set_stage(
@@ -677,6 +708,7 @@ def cmd_set_annotation(
             """,
             (qbo_id, tax_year, item_key, final_verified, final_status, final_note, actor, now),
         )
+        recompute_effective_reconciliation_stats(conn, qbo_id, tax_year)
     print(
         f"[OK] Saved annotation ({qbo_id}, {tax_year}, {item_key!r}): "
         f"verified={final_verified}, status={final_status}, note={final_note!r}"
@@ -699,12 +731,14 @@ def cmd_clear_annotation(
                 "DELETE FROM preparer_annotations WHERE qbo_id = ? AND tax_year = ?;",
                 (qbo_id, tax_year),
             )
+            recompute_effective_reconciliation_stats(conn, qbo_id, tax_year)
             print(f"[OK] Deleted {cur.rowcount} annotation(s) for ({qbo_id}, {tax_year}).")
         else:
             cur = conn.execute(
                 "DELETE FROM preparer_annotations WHERE qbo_id = ? AND tax_year = ? AND item_key = ?;",
                 (qbo_id, tax_year, item_key),
             )
+            recompute_effective_reconciliation_stats(conn, qbo_id, tax_year)
             print(f"[OK] Deleted {cur.rowcount} row(s) for ({qbo_id}, {tax_year}, {item_key!r}).")
 
 
@@ -834,10 +868,19 @@ def main() -> None:
     p_ann.add_argument("qbo_id", help="QBO Customer ID")
 
     # Patch & Maintenance
-    p_add = sub.add_parser("add-client", help="Manually enroll a client into engaged_clients")
-    p_add.add_argument("qbo_id", help="QBO Customer ID")
-    p_add.add_argument("--name", help="Override client_name (defaults to qbosp.csv)")
-    p_add.add_argument("--folder", help="Override sp_folder (defaults to qbosp.csv)")
+    p_init = sub.add_parser("init", help="Create uber_state.db and initialize schema if missing")
+    p_init.add_argument(
+        "--reset",
+        action="store_true",
+        help="Delete existing uber_state.db (and WAL/SHM sidecars) before initializing",
+    )
+
+    p_add = sub.add_parser(
+        "add-client", help="Manually enroll one or more clients into engaged_clients"
+    )
+    p_add.add_argument("qbo_ids", nargs="+", help="One or more QBO Customer IDs")
+    p_add.add_argument("--name", help="Override client_name (single QBO ID only)")
+    p_add.add_argument("--folder", help="Override sp_folder (single QBO ID only)")
 
     p_stage = sub.add_parser("set-stage", help="Set client_workflow.lifecycle_stage")
     p_stage.add_argument("qbo_id", help="QBO Customer ID")
@@ -888,6 +931,11 @@ def main() -> None:
     p_sql.add_argument("query", help="SQL query string")
 
     args = parser.parse_args()
+    if args.cmd == "init":
+        db_path = resolve_db_path(args.db, must_exist=False)
+        cmd_init(db_path, reset=args.reset)
+        return
+
     db_path = resolve_db_path(args.db)
     conn = open_db(db_path)
 
@@ -922,7 +970,7 @@ def main() -> None:
         elif args.cmd == "annotations":
             cmd_annotations(conn, str(args.qbo_id).strip(), tax_year)
         elif args.cmd == "add-client":
-            cmd_add_client(conn, str(args.qbo_id).strip(), tax_year, args.name, args.folder)
+            cmd_add_client(conn, args.qbo_ids, tax_year, args.name, args.folder)
         elif args.cmd == "set-stage":
             cmd_set_stage(conn, str(args.qbo_id).strip(), tax_year, args.stage, args.preparer)
         elif args.cmd == "queue-refresh":

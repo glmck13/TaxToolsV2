@@ -61,6 +61,8 @@ VALID_CHECKLIST_SOURCES = {
     "none",
 }
 
+PROMOTED_EXTRA_STATUS = "Matched"
+
 # Form types considered Hard Blockers if Missing/Partial/Wrong_Tax_Year/Encrypted_Unreadable
 HARD_BLOCKER_DOC_TYPES = {
     "w2",
@@ -346,6 +348,123 @@ def evaluate_readiness(
     if soft_open > 0:
         return "Prep_Startable", 0
     return "Ready", 0
+
+
+def recompute_effective_reconciliation_stats(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+) -> Optional[Tuple[str, int]]:
+    """
+    Recomputes effective readiness and slot tallies for an already-scanned client by
+    merging stored `reconciliation_json` with any `preparer_annotations` overrides
+    or promoted extra uploads, and persists the updated summary columns back to
+    `client_reconciliations`.
+
+    Returns `(readiness_tier, blocker_count)` if a reconciliation row exists, else `None`.
+    """
+    recon_row = conn.execute(
+        "SELECT reconciliation_json FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?",
+        (qbo_id, tax_year),
+    ).fetchone()
+    if not recon_row or not recon_row["reconciliation_json"]:
+        return None
+
+    ann_rows = conn.execute(
+        """
+        SELECT item_key, manual_status
+        FROM preparer_annotations
+        WHERE qbo_id = ? AND tax_year = ? AND manual_status IS NOT NULL
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
+
+    slot_overrides: Dict[int, str] = {}
+    promoted_extras = set()
+    for a in ann_rows:
+        key = a["item_key"] or ""
+        ms = a["manual_status"]
+        if key.startswith("slot:"):
+            try:
+                slot_overrides[int(key.split(":", 1)[1])] = ms
+            except (ValueError, IndexError):
+                continue
+        elif key.startswith("extra:") and ms == PROMOTED_EXTRA_STATUS:
+            promoted_extras.add(key.split(":", 1)[1])
+
+    recon = json.loads(recon_row["reconciliation_json"])
+    checklist_source = str(recon.get("checklist_source") or "proconnect").strip().lower()
+    slots = [dict(s) for s in (recon.get("checklist_results") or [])]
+
+    for s in slots:
+        idx = int(s["slot_index"])
+        s["effective_status"] = slot_overrides.get(idx) or s.get("status") or "Missing"
+
+    remaining_extras = []
+    for ex in recon.get("extra_or_unmatched_uploads") or []:
+        fp = ex.get("file_path") or ""
+        if fp in promoted_extras:
+            slots.append(
+                {
+                    "slot_index": len(slots),
+                    "expected_doc_type": "other",
+                    "checklist_text": ex.get("detected_summary") or fp,
+                    "status": "Matched",
+                    "effective_status": "Matched",
+                    "blocker_severity": "Soft_Deduction",
+                    "origin": "manual_promoted",
+                }
+            )
+        else:
+            remaining_extras.append(ex)
+
+    readiness_tier, blocker_count = evaluate_readiness(
+        slots,
+        remaining_extras,
+        checklist_source=checklist_source,
+    )
+
+    total_slots = len(slots)
+    matched_count = sum(
+        1 for s in slots if s["effective_status"] in ("Matched", "Waived_NA")
+    )
+    partial_count = sum(1 for s in slots if s["effective_status"] == "Partial")
+    missing_count = sum(
+        1
+        for s in slots
+        if s["effective_status"] in ("Missing", "Wrong_Tax_Year", "Encrypted_Unreadable")
+    )
+    extra_uploads_count = len(remaining_extras)
+    completion_pct = round((matched_count / total_slots) * 100.0, 2) if total_slots > 0 else 100.0
+
+    conn.execute(
+        """
+        UPDATE client_reconciliations
+        SET readiness_tier = ?,
+            blocker_count = ?,
+            matched_count = ?,
+            partial_count = ?,
+            missing_count = ?,
+            total_slots = ?,
+            extra_uploads_count = ?,
+            completion_pct = ?
+        WHERE qbo_id = ? AND tax_year = ?
+        """,
+        (
+            readiness_tier,
+            blocker_count,
+            matched_count,
+            partial_count,
+            missing_count,
+            total_slots,
+            extra_uploads_count,
+            completion_pct,
+            qbo_id,
+            tax_year,
+        ),
+    )
+
+    return readiness_tier, blocker_count
 
 
 # =============================================================================
