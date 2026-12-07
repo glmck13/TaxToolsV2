@@ -17,7 +17,7 @@ _DEFAULTS = {
     "AZURE_DOCUMENT_INTELLIGENCE_KEY": "",
     "AZURE_OPENAI_ENDPOINT": "",
     "AZURE_OPENAI_API_KEY": "",
-    "AZURE_OPENAI_DEPLOYMENT_NAME": "gpt-5.4",
+    "AZURE_OPENAI_DEPLOYMENT_NAME": "gpt-6-sol",
 }
 
 for _k, _v in _DEFAULTS.items():
