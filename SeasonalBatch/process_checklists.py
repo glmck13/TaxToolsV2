@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Process client tax checklists from Intuit ProConnect (optional via non-blocking stdin cURL)
+Process client tax checklists from Intuit ProConnect (optional via stdin cURL)
 with synthetic entity-template fallback from QBO Notes, generate formatted Excel workbooks,
 and maintain SharePoint folders, sharing links, and sp_links.json.
 
@@ -12,12 +12,10 @@ Hybrid SharePoint backend:
 import argparse
 import csv
 from datetime import datetime, timezone
-import errno
 import json
 import os
 from pathlib import Path
 import re
-import select
 import shlex
 import shutil
 import subprocess
@@ -41,13 +39,10 @@ DOCUMENT_ROOT = Path(os.getenv("DOCUMENT_ROOT", str(BASE_DIR))).resolve()
 TEMPLATE_DIR = DOCUMENT_ROOT / "checklist-templates"
 CHECKLISTS_DIR = DOCUMENT_ROOT / "checklists"
 
-DEFAULT_SITE_URL = os.getenv(
-    "SITE_URL",
-    "https://tarrantadvisors.sharepoint.com/sites/TarrantAdvisorsShare",
-)
-DEFAULT_DOC_LIBRARY = os.getenv("DOC_LIBRARY", "Shared Documents").strip("/") or "Shared Documents"
+SITE_URL = os.getenv("SITE_URL", "")
+DOC_LIBRARY = os.getenv("DOC_LIBRARY", "Shared Documents")
 
-QBO_APIBASE = os.environ.get("QBO_APIBASE", "").rstrip("/")
+QBO_APIBASE = os.environ.get("QBO_APIBASE", "")
 QBO_REALMID = os.environ.get("QBO_REALMID", "")
 QBO_ACCESS_TOKEN = os.environ.get("QBO_ACCESS_TOKEN", "")
 
@@ -77,8 +72,8 @@ CANONICAL_ENTITY_MAP: Dict[str, str] = {
 
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 HOST_BASE = "https://proconnect.intuit.com"
-RETURN_BASE = "https://ito-return-platform-prod-usw2-api.intuit.com"
-DOC_BASE = "https://ito-doc-management-prod-usw2-api.intuit.com"
+TAX_URL = "https://protaxdata.api.intuit.com"
+DOC_URL = "https://protaxonlinecommon.api.intuit.com"
 
 
 def _default_etc_file(filename: str) -> Path:
@@ -91,72 +86,36 @@ SP_LINKS_PATH = _default_etc_file("sp_links.json")
 
 
 # ---------------------------------------------------------------------------
-# Non-blocking STDIN cURL Parser
+# STDIN cURL Parser (ProConnect Auth)
 # ---------------------------------------------------------------------------
 
-def read_stdin_nonblocking() -> str:
-    """Read any immediately available data from stdin without blocking."""
-    try:
-        fd = sys.stdin.fileno()
-    except (AttributeError, ValueError, OSError):
-        return ""
+def parse_curl_headers() -> Dict[str, str]:
+    """Parses cURL command input from stdin to extract authorization headers (non-blocking if TTY)."""
+    if sys.stdin.isatty():
+        return {}
 
-    readable, _, _ = select.select([fd], [], [], 0.0)
-    if not readable:
-        return ""
+    curl_input = sys.stdin.read()
+    if not curl_input.strip():
+        return {}
 
-    orig_blocking = os.get_blocking(fd)
-    chunks: List[bytes] = []
-    try:
-        os.set_blocking(fd, False)
-        while True:
-            try:
-                data = os.read(fd, 65536)
-                if not data:
-                    break
-                chunks.append(data)
-            except BlockingIOError:
-                break
-            except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    break
-                raise
-    finally:
-        try:
-            os.set_blocking(fd, orig_blocking)
-        except OSError:
-            pass
-
-    return b"".join(chunks).decode("utf-8", errors="replace").strip()
-
-
-def parse_curl_headers(curl_text: str) -> Dict[str, str]:
-    """Extract HTTP headers (-H / --header / -b / --cookie) from a cURL string."""
     headers: Dict[str, str] = {}
-    if not curl_text:
-        return headers
-
-    cleaned = curl_text.replace("\\\n", " ").replace("\\\r\n", " ")
     try:
-        tokens = shlex.split(cleaned)
-    except ValueError as exc:
-        print(f"[WARNING] Failed to parse cURL input via shlex: {exc}", file=sys.stderr)
+        tokens = shlex.split(curl_input)
+    except ValueError:
         return headers
 
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in ("-H", "--header") and i + 1 < len(tokens):
-            hdr = tokens[i + 1]
-            if ":" in hdr:
-                k, v = hdr.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
-            i += 2
-        elif tok in ("-b", "--cookie") and i + 1 < len(tokens):
-            headers["cookie"] = tokens[i + 1]
-            i += 2
-        else:
-            i += 1
+    for i, token in enumerate(tokens):
+        if token in ("-H", "--header") and i + 1 < len(tokens):
+            header_string = tokens[i + 1]
+            if ":" in header_string:
+                key, value = header_string.split(":", 1)
+                headers[key.strip().lower()] = value.strip()
+        elif token in ("-b", "--cookie") and i + 1 < len(tokens):
+            if "cookie" not in headers:
+                headers["cookie"] = tokens[i + 1].strip()
+
+    headers.pop("accept-encoding", None)
+    headers.pop("host", None)
     return headers
 
 
@@ -179,16 +138,16 @@ class QBOClient:
         return {
             "Authorization": f"Bearer {self.access_token}",
             "Accept": "application/json",
-            "Accept-Encoding": "identity"
+            "Accept-Encoding": "identity",
         }
 
     def prefetch_all_customers(self) -> None:
-        """Load all QBO customers in paginated queries to avoid N+1 API roundtrips."""
+        """Load all active QBO customers in paginated queries to avoid N+1 API roundtrips."""
         headers = self._headers()
         start_pos = 1
         page_size = 1000
         while True:
-            query = f"SELECT * FROM Customer STARTPOSITION {start_pos} MAXRESULTS {page_size}"
+            query = f"SELECT * FROM Customer WHERE Active = true STARTPOSITION {start_pos} MAXRESULTS {page_size}"
             url = f"{self.base_url}/company/{self.realm_id}/query?query={urllib.parse.quote(query)}"
             resp = requests.get(url, headers=headers, timeout=30)
             if resp.status_code != 200:
@@ -222,17 +181,19 @@ class QBOClient:
         return cust
 
 
-def parse_qbo_profile(customer: Optional[Dict[str, Any]]) -> Tuple[str, List[str], str]:
+def parse_qbo_profile(customer: Optional[Dict[str, Any]]) -> Tuple[str, List[str], str, str]:
     """
     Parse QBO Customer record to extract:
       - canonical entity_type (default 'individual')
       - unique list of client/signer email addresses
       - display_name
+      - proconnect client_entity_id (from ClientEntityId or Notes JSON)
     """
     if not customer:
-        return "individual", [], ""
+        return "individual", [], "", ""
 
     display_name = customer.get("DisplayName", "").strip()
+    client_entity_id = str(customer.get("ClientEntityId") or "").strip()
     emails: List[str] = []
     seen: Set[str] = set()
 
@@ -255,6 +216,11 @@ def parse_qbo_profile(customer: Optional[Dict[str, Any]]) -> Tuple[str, List[str
             if isinstance(notes_json, str):
                 notes_json = json.loads(notes_json)
             if isinstance(notes_json, dict):
+                if not client_entity_id:
+                    client_entity_id = str(
+                        notes_json.get("client_id") or notes_json.get("ClientEntityId") or ""
+                    ).strip()
+
                 raw_entity = re.sub(r"[\s-]+", "_", str(notes_json.get("entity", "")).strip().lower())
                 if raw_entity in CANONICAL_ENTITY_MAP:
                     entity_type = CANONICAL_ENTITY_MAP[raw_entity]
@@ -270,10 +236,14 @@ def parse_qbo_profile(customer: Optional[Dict[str, Any]]) -> Tuple[str, List[str
                 raw_entity = re.sub(r"[\s-]+", "_", m.group(1).strip().lower())
                 if raw_entity in CANONICAL_ENTITY_MAP:
                     entity_type = CANONICAL_ENTITY_MAP[raw_entity]
+            if not client_entity_id:
+                m_cid = re.search(r'"(?:client_id|ClientEntityId)"\s*:\s*"?([^",}]+)"?', notes_raw)
+                if m_cid:
+                    client_entity_id = m_cid.group(1).strip()
             for found in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", notes_raw):
                 _add_email(found)
 
-    return entity_type, emails, display_name
+    return entity_type, emails, display_name, client_entity_id
 
 
 # ---------------------------------------------------------------------------
@@ -292,40 +262,21 @@ class ProConnectClient:
             "Origin": HOST_BASE,
             "Referer": f"{HOST_BASE}/",
         })
-        for k in (
-            "authorization",
-            "cookie",
-            "intuit_tid",
-            "intuit_originating_ip",
-            "x-intuit-auth",
-            "x-intuit-realm-id",
-            "x-client-version",
-        ):
-            if k in headers:
-                self.session.headers[k] = headers[k]
+        for k, v in headers.items():
+            if k not in ("host", "accept-encoding", "content-length"):
+                self.session.headers[k] = v
 
-        self.realm_id = self._extract_realm_id(headers)
         self.active = bool(headers.get("authorization"))
-
-    @staticmethod
-    def _extract_realm_id(headers: Dict[str, str]) -> Optional[str]:
-        if "x-intuit-realm-id" in headers:
-            return headers["x-intuit-realm-id"]
-        for key in ("referer", "cookie"):
-            val = headers.get(key, "")
-            m = re.search(r"realm[Ii]d[=:/](\d+)", val)
-            if m:
-                return m.group(1)
-        return QBO_REALMID or None
+        self.returns_by_client_id: Dict[str, Dict[str, Any]] = {}
 
     def get_returns(self, tax_year: str) -> List[Dict[str, Any]]:
         if not self.active:
             return []
-        url = f"{RETURN_BASE}/v1/returns/filter/{tax_year}"
-        req_headers = {"x-intuit-realm-id": self.realm_id} if self.realm_id else {}
+        prior_year = str(int(tax_year) - 1)
+        url = f"{TAX_URL}/v1/returns/filter/{prior_year}?use-oii-client-id=true"
 
         try:
-            resp = self.session.post(url, json={}, headers=req_headers, timeout=30)
+            resp = self.session.get(url, timeout=30)
         except requests.RequestException as exc:
             print(f"[WARNING] ProConnect returns request error: {exc}; disabling ProConnect fetches.")
             self.active = False
@@ -341,22 +292,25 @@ class ProConnectClient:
             return []
 
         data = resp.json()
-        if isinstance(data, list):
-            return data
-        return data.get("returns", data.get("items", []))
+        returns_list = data if isinstance(data, list) else data.get("returns", data.get("items", []))
+        for ret in returns_list:
+            if isinstance(ret, dict) and ret.get("id_client"):
+                self.returns_by_client_id[str(ret["id_client"])] = ret
+        return returns_list
 
-    def get_checklist(self, return_id: str, tax_year: str) -> Optional[Dict[str, Any]]:
-        if not self.active:
+    def get_checklist(self, client_entity_id: str, tax_year: str) -> Optional[Dict[str, Any]]:
+        if not self.active or not client_entity_id:
             return None
-        url = f"{DOC_BASE}/v1/doc-checklist/{return_id}?currentYear={tax_year}"
-        req_headers = {"x-intuit-realm-id": self.realm_id} if self.realm_id else {}
+        url = f"{DOC_URL}/v1/doc-checklist/{client_entity_id}?currentYear={tax_year}"
 
         try:
-            resp = self.session.get(url, headers=req_headers, timeout=30)
+            resp = self.session.get(url, timeout=30)
         except requests.RequestException as exc:
-            print(f"[WARNING] ProConnect checklist error for return {return_id}: {exc}")
+            print(f"[WARNING] ProConnect checklist error for client {client_entity_id}: {exc}")
             return None
 
+        if resp.status_code == 404:
+            return None
         if resp.status_code in (401, 403):
             print("[WARNING] ProConnect token expired mid-run; disabling further ProConnect fetches.")
             self.active = False
@@ -490,32 +444,41 @@ def resolve_checklist_for_client(
             print(f"[WARNING] Could not read existing {local_path.name}: {exc}")
 
     # Upgrade missing or synthetic checklist if live ProConnect session is active
-    if pc_client and pc_client.active and proconnect_id and existing_source != "proconnect":
-        pc_raw = pc_client.get_checklist(proconnect_id, tax_year)
-        if isinstance(pc_raw, dict):
-            raw_docs = (
-                pc_raw.get("checklist", {}).get("sourceDocuments")
-                if isinstance(pc_raw.get("checklist"), dict)
-                else pc_raw.get("sourceDocuments")
-            )
-            normalized_pc: Dict[str, Any] = {
-                "qbo_id": str(qbo_id),
-                "client_name": client_name,
-                "returnId": str(pc_raw.get("returnId") or proconnect_id),
-                "return_name": str(pc_raw.get("return_name") or f"{tax_year} {entity_type.upper()} Return"),
-                "checklist_source": "proconnect",
-                "entity_type": entity_type,
-                "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "checklist": {
-                    "sourceDocuments": raw_docs if isinstance(raw_docs, list) else [],
-                },
-            }
-            if has_valid_checklist_items(normalized_pc):
-                if dry_run:
-                    print(f"  [DRY RUN] Would save ProConnect checklist -> {local_path}")
+    if pc_client and pc_client.active and existing_source != "proconnect":
+        if not proconnect_id:
+            print(f"  [INFO] No ProConnect ClientEntityId found in QBO for QBO ID {qbo_id}; using synthetic fallback.")
+        else:
+            pc_raw = pc_client.get_checklist(proconnect_id, tax_year)
+            if pc_raw is None:
+                print(f"  [INFO] No ProConnect checklist returned for ClientEntityId {proconnect_id} ({tax_year}); using synthetic fallback.")
+            elif isinstance(pc_raw, dict):
+                ret_info = pc_client.returns_by_client_id.get(proconnect_id, {})
+                raw_docs = (
+                    pc_raw.get("checklist", {}).get("sourceDocuments")
+                    if isinstance(pc_raw.get("checklist"), dict)
+                    else pc_raw.get("sourceDocuments")
+                )
+                normalized_pc: Dict[str, Any] = {
+                    "qbo_id": str(qbo_id),
+                    "client_id": proconnect_id,
+                    "client_name": client_name,
+                    "returnId": str(pc_raw.get("returnId") or ret_info.get("id") or proconnect_id),
+                    "return_name": str(pc_raw.get("return_name") or ret_info.get("name") or f"{tax_year} {entity_type.upper()} Return"),
+                    "checklist_source": "proconnect",
+                    "entity_type": entity_type,
+                    "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "checklist": {
+                        "sourceDocuments": raw_docs if isinstance(raw_docs, list) else [],
+                    },
+                }
+                if has_valid_checklist_items(normalized_pc):
+                    if dry_run:
+                        print(f"  [DRY RUN] Would save ProConnect checklist -> {local_path}")
+                    else:
+                        _write_json_atomic(local_path, normalized_pc)
+                    return normalized_pc, "proconnect (fetched)", True
                 else:
-                    _write_json_atomic(local_path, normalized_pc)
-                return normalized_pc, "proconnect (fetched)", True
+                    print(f"  [INFO] ProConnect checklist for ClientEntityId {proconnect_id} ({tax_year}) had 0 items; using synthetic fallback.")
 
     if existing is not None:
         return existing, f"existing ({existing_source})", False
@@ -726,7 +689,7 @@ def generate_excel_checklist(
 # ---------------------------------------------------------------------------
 
 class SharePointHybridManager:
-    def __init__(self, site_url: str, doc_library: str = DEFAULT_DOC_LIBRARY, dry_run: bool = False):
+    def __init__(self, site_url: str, doc_library: str = DOC_LIBRARY, dry_run: bool = False):
         self.site_url = site_url.rstrip("/")
         self.doc_library = doc_library.strip("/") or "Shared Documents"
         self.dry_run = dry_run
@@ -1026,7 +989,6 @@ class SharePointHybridManager:
         if existing_url:
             return existing_url, existing_link_id
 
-        # Deduplicate and clean recipient emails
         seen_emails: Set[str] = set()
         clean_emails: List[str] = []
         for addr in emails:
@@ -1181,7 +1143,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Process client tax checklists (optional stdin cURL + synthetic QBO fallback) and maintain SharePoint."
     )
-    parser.add_argument("--doc-lib", default=DEFAULT_DOC_LIBRARY, help="SharePoint Document Library root (default: Shared Documents)")
+    parser.add_argument("--doc-lib", default=DOC_LIBRARY, help="SharePoint Document Library root (default: Shared Documents)")
     parser.add_argument("--tax-year", default=os.getenv("TAX_YEAR", "2026"), help="Tax year subfolder (default: 2026)")
     parser.add_argument("--qbo-id", help="Process only a specific QBO customer ID")
     parser.add_argument("--limit", type=int, default=0, help="Limit number of clients processed (0 = no limit)")
@@ -1193,9 +1155,8 @@ def main() -> int:
     if args.dry_run:
         print("=== DRY RUN MODE ENABLED: No files, JSON, or SharePoint resources will be modified ===")
 
-    # 1. Non-blocking read of stdin for optional ProConnect cURL command
-    stdin_text = read_stdin_nonblocking()
-    curl_headers = parse_curl_headers(stdin_text) if stdin_text else {}
+    # 1. Read optional ProConnect cURL headers from stdin (non-blocking if interactive TTY)
+    curl_headers = parse_curl_headers()
     pc_client: Optional[ProConnectClient] = None
 
     if curl_headers.get("authorization"):
@@ -1212,7 +1173,7 @@ def main() -> int:
     if not args.cleanup and not args.qbo_id:
         qbo.prefetch_all_customers()
 
-    sp = SharePointHybridManager(site_url=DEFAULT_SITE_URL, doc_library=args.doc_lib, dry_run=args.dry_run)
+    sp = SharePointHybridManager(site_url=SITE_URL, doc_library=args.doc_lib, dry_run=args.dry_run)
     sp.ensure_drive_id()
 
     # 3. Load qbosp.csv and sp_links.json
@@ -1243,7 +1204,6 @@ def main() -> int:
     try:
         for row in csv_rows:
             qbo_id = row["qbo_id"]
-            pc_id = row["proconnect_id"]
 
             existing_entry = sp_links.get(qbo_id)
             raw_sp_folder = row["sp_folder"] or (existing_entry.get("folder_path", "") if existing_entry else "")
@@ -1251,7 +1211,6 @@ def main() -> int:
                 print(f"[{qbo_id}] Skipping — no SharePoint folder_path in qbosp.csv or sp_links.json.")
                 continue
 
-            # Canonical site-relative folder path (e.g. "/Shared Documents/Client - SHARED")
             sp_folder = sp._site_relative_folder(raw_sp_folder)
 
             record: Dict[str, Any] = {
@@ -1288,7 +1247,8 @@ def main() -> int:
                 continue
 
             cust = qbo.get_customer(qbo_id)
-            entity_type, emails, qbo_display_name = parse_qbo_profile(cust)
+            entity_type, emails, qbo_display_name, qbo_client_entity_id = parse_qbo_profile(cust)
+            pc_id = row["proconnect_id"] or qbo_client_entity_id
             client_name = row["client_name"] or qbo_display_name or f"Client {qbo_id}"
 
             print(f"\n[{qbo_id}] {client_name} (entity={entity_type})")
@@ -1298,7 +1258,7 @@ def main() -> int:
                 print(f"  [ERROR] Unable to verify/create SharePoint folder {sp_folder}/{args.tax_year}; skipping.")
                 continue
 
-            # Step B: Maintain/repair SharePoint sharing link via m365 CLI (only resolve when folder_url is missing)
+            # Step B: Maintain/repair SharePoint sharing link via m365 CLI
             if not record["folder_url"]:
                 resolved_url, resolved_link_id = sp.get_or_create_sharing_link(
                     sp_folder=sp_folder,
@@ -1330,12 +1290,13 @@ def main() -> int:
             needs_upload = args.force_upload or checklist_updated or not bool(record["checklist_url"])
             if needs_upload and checklist_data:
                 xlsx_tmp = tmp_work_dir / "Tax_Checklist.xlsx"
-                generate_excel_checklist(
-                    checklist_data=checklist_data,
-                    output_path=xlsx_tmp,
-                    client_name=client_name,
-                    tax_year=args.tax_year,
-                )
+                if not args.dry_run:
+                    generate_excel_checklist(
+                        checklist_data=checklist_data,
+                        output_path=xlsx_tmp,
+                        client_name=client_name,
+                        tax_year=args.tax_year,
+                    )
                 uploaded_url = sp.upload_file_graph(
                     local_file=xlsx_tmp,
                     sp_folder=sp_folder,
