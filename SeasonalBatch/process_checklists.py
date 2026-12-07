@@ -279,16 +279,16 @@ class ProConnectClient:
             resp = self.session.get(url, timeout=30)
         except requests.RequestException as exc:
             print(f"[WARNING] ProConnect returns request error: {exc}; disabling ProConnect fetches.")
-            self.active = False
+            #self.active = False
             return []
 
         if resp.status_code in (401, 403):
             print("[WARNING] ProConnect token unauthorized/expired (401/403); falling back to local/synthetic checklists.")
-            self.active = False
+            #self.active = False
             return []
         if resp.status_code != 200:
             print(f"[WARNING] ProConnect returns fetch failed ({resp.status_code}); falling back to local/synthetic checklists.")
-            self.active = False
+            #self.active = False
             return []
 
         data = resp.json()
@@ -313,7 +313,7 @@ class ProConnectClient:
             return None
         if resp.status_code in (401, 403):
             print("[WARNING] ProConnect token expired mid-run; disabling further ProConnect fetches.")
-            self.active = False
+            #self.active = False
             return None
         if resp.status_code != 200:
             return None
