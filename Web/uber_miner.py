@@ -936,7 +936,7 @@ def scrub_pii_text(text: str, max_chars: int = 8000) -> str:
     cleaned = LABELED_SHORT_ACCT_SCRUB_PATTERN.sub(r"\1***\2", cleaned)
     cleaned = DASHED_ACCT_SCRUB_PATTERN.sub(r"***-\1", cleaned)
     cleaned = ACCOUNT_NUMBER_PATTERN.sub(
-        lambda m: f"***{m.group(0)[-4:]}" if len(m.group(0)) <= 16 else "[REDACTED-NUM]",
+        lambda m: f"***{m.group(0)[-4:]}",
         cleaned,
     )
     lines = [re.sub(r"[ \t\r\f\v]+", " ", line).strip() for line in cleaned.splitlines()]
