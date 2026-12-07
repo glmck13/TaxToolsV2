@@ -24,6 +24,6 @@ export AZURE_DOCUMENT_INTELLIGENCE_KEY=""
 # Azure OpenAI (Structured Reconciliation & Nugget Extraction)
 export AZURE_OPENAI_ENDPOINT="https://tarrantadvisors.openai.azure.com/"
 export AZURE_OPENAI_API_KEY=""
-export AZURE_OPENAI_DEPLOYMENT_NAME="gpt-5.4"
+export AZURE_OPENAI_DEPLOYMENT_NAME="gpt-6-sol"
 
 exec python3 "$MINER_SCRIPT" "$@"
