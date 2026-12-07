@@ -380,6 +380,7 @@ def recompute_effective_reconciliation_stats(
     ).fetchall()
 
     slot_overrides: Dict[int, str] = {}
+    extra_overrides: Dict[str, str] = {}
     promoted_extras = set()
     for a in ann_rows:
         key = a["item_key"] or ""
@@ -389,8 +390,11 @@ def recompute_effective_reconciliation_stats(
                 slot_overrides[int(key.split(":", 1)[1])] = ms
             except (ValueError, IndexError):
                 continue
-        elif key.startswith("extra:") and ms == PROMOTED_EXTRA_STATUS:
-            promoted_extras.add(key.split(":", 1)[1])
+        elif key.startswith("extra:"):
+            extra_path = key.split(":", 1)[1]
+            extra_overrides[extra_path] = ms
+            if ms == PROMOTED_EXTRA_STATUS:
+                promoted_extras.add(extra_path)
 
     recon = json.loads(recon_row["reconciliation_json"])
     checklist_source = str(recon.get("checklist_source") or "proconnect").strip().lower()
@@ -398,7 +402,21 @@ def recompute_effective_reconciliation_stats(
 
     for s in slots:
         idx = int(s["slot_index"])
-        s["effective_status"] = slot_overrides.get(idx) or s.get("status") or "Missing"
+        origin = (s.get("origin") or "").strip().lower()
+        matched_raw = s.get("matched_files") or []
+        promoted_path = (
+            s.get("promoted_from_path")
+            or (
+                matched_raw[0].get("rel_path")
+                if origin == "auto_promoted" and matched_raw
+                else None
+            )
+        )
+        if origin == "auto_promoted" and promoted_path:
+            override_status = extra_overrides.get(promoted_path)
+        else:
+            override_status = slot_overrides.get(idx)
+        s["effective_status"] = override_status or s.get("status") or "Missing"
 
     remaining_extras = []
     for ex in recon.get("extra_or_unmatched_uploads") or []:

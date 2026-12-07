@@ -536,9 +536,12 @@
         const ann = s.annotation || {};
         const isManualPromoted =
           s.origin === "manual_promoted" && Boolean(s.promoted_from_path);
-        const itemKey = isManualPromoted
-          ? `extra:${s.promoted_from_path}`
-          : `slot:${s.slot_index}`;
+        const isAutoPromoted =
+          s.origin === "auto_promoted" && Boolean(s.promoted_from_path);
+        const itemKey =
+          isManualPromoted || isAutoPromoted
+            ? `extra:${s.promoted_from_path}`
+            : `slot:${s.slot_index}`;
         const isOverride =
           !isManualPromoted &&
           Boolean(ann.manual_status && ann.manual_status !== s.ai_status);

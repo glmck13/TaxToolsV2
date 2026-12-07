@@ -201,8 +201,23 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
 
     for slot in recon.get("checklist_results") or []:
         idx = int(slot["slot_index"])
+        origin = slot.get("origin") or default_origin
+        matched_raw = slot.get("matched_files") or []
+        promoted_path = (
+            slot.get("promoted_from_path")
+            or (
+                matched_raw[0].get("rel_path")
+                if origin == "auto_promoted" and matched_raw
+                else None
+            )
+        )
+        ann_key = (
+            f"extra:{promoted_path}"
+            if (origin == "auto_promoted" and promoted_path)
+            else f"slot:{idx}"
+        )
         ann = ann_by_key.get(
-            f"slot:{idx}",
+            ann_key,
             {
                 "is_verified": False,
                 "manual_status": None,
@@ -258,8 +273,8 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "ai_status": ai_status,
                 "effective_status": effective_status,
                 "blocker_severity": slot.get("blocker_severity") or "Soft_Deduction",
-                "origin": slot.get("origin") or default_origin,
-                "promoted_from_path": slot.get("promoted_from_path"),
+                "origin": origin,
+                "promoted_from_path": promoted_path,
                 "matched_files": enriched_matched,
                 "superseded_files": enriched_superseded,
                 "suggested_filename": slot.get("suggested_filename"),

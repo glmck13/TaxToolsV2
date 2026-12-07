@@ -9,9 +9,10 @@ Handles:
      `uberapp_archive.py` so the historical SharePoint HTML snapshot is generated).
   2. `item_update`: upserting `is_verified`, `manual_status`, and `preparer_note` in
      `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>` (including
-     `manual_status='Matched'` / `null` to promote or demote extra uploads),
-     recomputing materialized `client_reconciliations` summary counts, and
-     auto-promoting `Intake` -> `Ready_For_Prep` if an override or promotion clears blockers.
+     `manual_status='Matched'` / `null` to promote or demote extra uploads, or status
+     overrides on `auto_promoted` slots), recomputing materialized `client_reconciliations`
+     summary counts, and auto-promoting `Intake` -> `Ready_For_Prep` if an override or
+     promotion clears blockers.
 
 Requires non-empty `actor` initials/name for audit attribution and blocks edits with
 409 Conflict if `lifecycle_stage == 'Filed_Archived'`.
@@ -184,12 +185,7 @@ def main() -> None:
                         manual_status = None
                     else:
                         manual_status = str(raw_ms).strip()
-                        allowed_statuses = (
-                            {PROMOTED_EXTRA_STATUS}
-                            if is_extra_key
-                            else VALID_MANUAL_STATUSES
-                        )
-                        if manual_status not in allowed_statuses:
+                        if manual_status not in VALID_MANUAL_STATUSES:
                             send_error(
                                 f"Invalid manual_status '{manual_status}' for '{item_key}'.",
                                 status_code=400,
