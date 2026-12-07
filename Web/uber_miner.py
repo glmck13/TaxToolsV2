@@ -140,9 +140,10 @@ INTERNAL_QUESTIONNAIRE_PATTERN = re.compile(
 )
 
 PREPARED_RETURN_FILENAME_PATTERN = re.compile(
-    r"(?:\b20\d{2}\s+(?:federal|state|us|[a-z]{2})?\s*tax\s+return\b"
-    r"|\btax\s+return\s+20\d{2}\b"
+    r"(?:\b(?:20\d{2}\s+)?(?:federal|state|us|[a-z]{2})?\s*(?:tax|atx)\s+returns?\b"
+    r"|\bamended\s+returns?\b"
     r"|\bform\s+1040\b"
+    r"|\be\s*signatures?\b"
     r"|^(?:us|federal|[a-z]{2})\s+signature\s+form\s+for\b"
     r"|^complete\s+return\s+for\b"
     r"|\be\s*file\s+(?:authorization|signature|form)\b)",
@@ -1977,14 +1978,12 @@ def estimate_openai_cost(
     cached_prompt_tokens: int = 0,
 ) -> float:
     name = deployment_name.lower()
-    if "5.4-nano" in name or "5.4_nano" in name:
-        in_rate, cached_rate, out_rate = 0.00020, 0.00002, 0.00125
+    if "6-sol" in name or "6_sol" in name:
+        in_rate, cached_rate, out_rate = 0.00200, 0.00020, 0.01000
     elif "5.4-mini" in name or "5.4_mini" in name:
         in_rate, cached_rate, out_rate = 0.00075, 0.000075, 0.00450
     elif "5.4" in name:
         in_rate, cached_rate, out_rate = 0.00250, 0.00025, 0.01500
-    elif "mini" in name:
-        in_rate, cached_rate, out_rate = 0.00015, 0.000075, 0.00060
     else:
         in_rate, cached_rate, out_rate = 0.00250, 0.00125, 0.01000
 
@@ -2511,8 +2510,8 @@ def _parse_with_backoff(
     max_retries: int = OPENAI_MAX_RETRIES,
 ):
     dep_lower = deployment_name.lower()
-    is_gpt5 = "gpt-5" in dep_lower
-    is_o_series = any(k in dep_lower for k in ("o1", "o3", "o4"))
+    is_reasoning_model = any(k in dep_lower for k in ("gpt-5", "gpt-6"))
+    reasoning_effort = os.environ.get("AZURE_OPENAI_REASONING_EFFORT", "low").strip().lower()
     token_budget = max_completion_tokens
 
     for attempt in range(max_retries):
@@ -2523,12 +2522,9 @@ def _parse_with_backoff(
                 "response_format": ClientReconciliationResult,
                 "timeout": 180.0,
             }
-            if is_gpt5:
+            if is_reasoning_model:
                 kwargs["max_completion_tokens"] = token_budget
-                kwargs["reasoning_effort"] = "none"
-            elif is_o_series:
-                kwargs["max_completion_tokens"] = token_budget
-                kwargs["reasoning_effort"] = "low"
+                kwargs["reasoning_effort"] = reasoning_effort
             else:
                 kwargs["max_tokens"] = token_budget
                 kwargs["temperature"] = 0.0
