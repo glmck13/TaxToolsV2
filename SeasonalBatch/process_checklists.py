@@ -1003,14 +1003,13 @@ class SharePointHybridManager:
             print(f"  [WARNING] No client email found in QBO for '{folder_relative_path}'. Skipping sharing link resolution.")
             return None, None
 
-        if not self.dry_run:
-            existing_sp_url = self.find_existing_edit_sharing_link(folder_relative_path, clean_emails)
-            if existing_sp_url:
-                print(
-                    f"  Found existing SharePoint edit link covering all QBO email(s) "
-                    f"({', '.join(clean_emails)}); storing folder_link_id=null"
-                )
-                return existing_sp_url, None
+        existing_sp_url = self.find_existing_edit_sharing_link(folder_relative_path, clean_emails)
+        if existing_sp_url:
+            print(
+                f"  Found existing SharePoint edit link covering all QBO email(s) "
+                f"({', '.join(clean_emails)}); storing folder_link_id={existing_sp_url}"
+            )
+            return existing_sp_url, None
 
         recipient_emails = ",".join(clean_emails)
 
@@ -1145,7 +1144,7 @@ def main() -> int:
     )
     parser.add_argument("--doc-lib", default=DOC_LIBRARY, help="SharePoint Document Library root (default: Shared Documents)")
     parser.add_argument("--tax-year", default=os.getenv("TAX_YEAR", "2026"), help="Tax year subfolder (default: 2026)")
-    parser.add_argument("--qbo-id", help="Process only a specific QBO customer ID")
+    parser.add_argument("--qbo-id", nargs="+", help="Process only specific QBO customer ID(s) (e.g. --qbo-id 272 456 15)")
     parser.add_argument("--limit", type=int, default=0, help="Limit number of clients processed (0 = no limit)")
     parser.add_argument("--force-upload", action="store_true", help="Regenerate and re-upload Tax Checklist.xlsx even if checklist_url is set")
     parser.add_argument("--cleanup", action="store_true", help="Remove uploaded Tax Checklist.xlsx and sharing links created by automation")
@@ -1181,17 +1180,20 @@ def main() -> int:
     sp_links = load_sp_links(SP_LINKS_PATH)
 
     if args.qbo_id:
-        csv_rows = [r for r in csv_rows if r["qbo_id"] == str(args.qbo_id)]
-        if not csv_rows and str(args.qbo_id) in sp_links:
-            entry = sp_links[str(args.qbo_id)]
-            leaf = entry.get("folder_path", "").rstrip("/").split("/")[-1]
-            cname = re.sub(r"\s*-\s*SHARED$", "", leaf, flags=re.IGNORECASE).strip()
-            csv_rows = [{
-                "qbo_id": str(args.qbo_id),
-                "proconnect_id": "",
-                "sp_folder": entry.get("folder_path", ""),
-                "client_name": cname,
-            }]
+        target_ids = {str(qid).strip() for qid in args.qbo_id if str(qid).strip()}
+        csv_rows = [r for r in csv_rows if r["qbo_id"] in target_ids]
+        found_ids = {r["qbo_id"] for r in csv_rows}
+        for missing_id in sorted(target_ids - found_ids):
+            if missing_id in sp_links:
+                entry = sp_links[missing_id]
+                leaf = entry.get("folder_path", "").rstrip("/").split("/")[-1]
+                cname = re.sub(r"\s*-\s*SHARED$", "", leaf, flags=re.IGNORECASE).strip()
+                csv_rows.append({
+                    "qbo_id": missing_id,
+                    "proconnect_id": "",
+                    "sp_folder": entry.get("folder_path", ""),
+                    "client_name": cname,
+                })
 
     if args.limit > 0:
         csv_rows = csv_rows[: args.limit]
