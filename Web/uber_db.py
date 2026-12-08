@@ -16,12 +16,12 @@ Patch & Maintenance Subcommands:
   init [--reset]                      Create uber_state.db and initialize schema (optional --reset wipes existing)
   add-client <qbo_id> [<qbo_id> ...]  Manually enroll one or more engaged clients (resolves from qbosp.csv)
   set-stage <qbo_id> <stage>          Update client_workflow.lifecycle_stage (and optional --preparer)
-  queue-refresh <qbo_id>              Flag client_workflow.refresh_pending = 1 for immediate daemon pickup
+  queue-refresh <qbo_id> [<qbo_id> ...] Flag client_workflow.refresh_pending = 1 for immediate daemon pickup
   set-pa-flag <qbo_id> <0|1>          Set or clear client_workflow.pa_event_pending
   clear-error [<qbo_id> | --all]      Clear client_workflow.last_error without resetting stage/cache
   set-annotation <qbo_id> <item_key>  Create or update a preparer_annotations row
   clear-annotation <qbo_id> <key>     Delete a preparer_annotations row (or --all for client)
-  reset-client <qbo_id>               Purge cached extractions & reconciliation, reset workflow to Intake + refresh
+  reset-client <qbo_id> [<qbo_id> ...] Purge cached extractions & reconciliation, reset workflow to Intake + refresh
   delete-client <qbo_id> --yes        Cascade-delete client from engaged_clients and all child tables
   vacuum                              Checkpoint WAL and run VACUUM on uber_state.db
   sql "<query>"                       Execute an ad-hoc read/write SQL statement (commits if write)
@@ -579,23 +579,37 @@ def cmd_set_stage(
     print(f"[OK] ({qbo_id}, {tax_year}) lifecycle_stage -> {stage}")
 
 
-def cmd_queue_refresh(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
-    require_engaged(conn, qbo_id, tax_year)
+def cmd_queue_refresh(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str) -> None:
+    clean_ids: List[str] = []
+    seen = set()
+    for raw in qbo_ids:
+        qid = raw.strip()
+        if qid and qid not in seen:
+            seen.add(qid)
+            clean_ids.append(qid)
+
+    if not clean_ids:
+        die("At least one QBO ID is required.")
+
+    for qid in clean_ids:
+        require_engaged(conn, qid, tax_year)
+
     now = utc_now_iso()
     with conn:
-        ensure_workflow_row(conn, qbo_id, tax_year)
-        conn.execute(
-            """
-            UPDATE client_workflow
-            SET refresh_pending = 1,
-                refresh_requested_by = 'cli:queue-refresh',
-                refresh_requested_at = ?,
-                updated_at = ?
-            WHERE qbo_id = ? AND tax_year = ?;
-            """,
-            (now, now, qbo_id, tax_year),
-        )
-    print(f"[OK] Queued refresh_pending=1 for ({qbo_id}, {tax_year}).")
+        for qid in clean_ids:
+            ensure_workflow_row(conn, qid, tax_year)
+            conn.execute(
+                """
+                UPDATE client_workflow
+                SET refresh_pending = 1,
+                    refresh_requested_by = 'cli:queue-refresh',
+                    refresh_requested_at = ?,
+                    updated_at = ?
+                WHERE qbo_id = ? AND tax_year = ?;
+                """,
+                (now, now, qid, tax_year),
+            )
+    print(f"[OK] Queued refresh_pending=1 for ({', '.join(clean_ids)}) in tax year {tax_year}.")
 
 
 def cmd_set_pa_flag(conn: sqlite3.Connection, qbo_id: str, tax_year: str, flag_val: int) -> None:
@@ -742,40 +756,54 @@ def cmd_clear_annotation(
             print(f"[OK] Deleted {cur.rowcount} row(s) for ({qbo_id}, {tax_year}, {item_key!r}).")
 
 
-def cmd_reset_client(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
-    require_engaged(conn, qbo_id, tax_year)
+def cmd_reset_client(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str) -> None:
+    clean_ids: List[str] = []
+    seen = set()
+    for raw in qbo_ids:
+        qid = raw.strip()
+        if qid and qid not in seen:
+            seen.add(qid)
+            clean_ids.append(qid)
+
+    if not clean_ids:
+        die("At least one QBO ID is required.")
+
+    for qid in clean_ids:
+        require_engaged(conn, qid, tax_year)
+
     now = utc_now_iso()
     with conn:
-        del_files = conn.execute(
-            "DELETE FROM file_extractions WHERE qbo_id = ? AND tax_year = ?;",
-            (qbo_id, tax_year),
-        ).rowcount
-        del_rec = conn.execute(
-            "DELETE FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?;",
-            (qbo_id, tax_year),
-        ).rowcount
-        ensure_workflow_row(conn, qbo_id, tax_year)
-        conn.execute(
-            """
-            UPDATE client_workflow
-            SET lifecycle_stage = 'Intake',
-                refresh_pending = 1,
-                refresh_requested_by = 'cli:reset-client',
-                refresh_requested_at = ?,
-                last_error = NULL,
-                archived_rel_path = NULL,
-                archived_sp_unique_id = NULL,
-                archived_at = NULL,
-                archived_by = NULL,
-                updated_at = ?
-            WHERE qbo_id = ? AND tax_year = ?;
-            """,
-            (now, now, qbo_id, tax_year),
-        )
-    print(
-        f"[OK] Reset ({qbo_id}, {tax_year}): deleted {del_files} file_extractions and "
-        f"{del_rec} client_reconciliations; workflow reset to Intake + refresh_pending=1."
-    )
+        for qid in clean_ids:
+            del_files = conn.execute(
+                "DELETE FROM file_extractions WHERE qbo_id = ? AND tax_year = ?;",
+                (qid, tax_year),
+            ).rowcount
+            del_rec = conn.execute(
+                "DELETE FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?;",
+                (qid, tax_year),
+            ).rowcount
+            ensure_workflow_row(conn, qid, tax_year)
+            conn.execute(
+                """
+                UPDATE client_workflow
+                SET lifecycle_stage = 'Intake',
+                    refresh_pending = 1,
+                    refresh_requested_by = 'cli:reset-client',
+                    refresh_requested_at = ?,
+                    last_error = NULL,
+                    archived_rel_path = NULL,
+                    archived_sp_unique_id = NULL,
+                    archived_at = NULL,
+                    archived_by = NULL,
+                    updated_at = ?
+                WHERE qbo_id = ? AND tax_year = ?;
+                """,
+                (now, now, qid, tax_year),
+            )
+            print(
+                f"[OK] Reset ({qid}, {tax_year}): deleted {del_files} file_extractions and "
+                f"{del_rec} client_reconciliations; workflow reset to Intake + refresh_pending=1."
+            )
 
 
 def cmd_delete_client(conn: sqlite3.Connection, qbo_id: str, tax_year: str, confirmed: bool) -> None:
@@ -892,7 +920,7 @@ def main() -> None:
     p_stage.add_argument("--preparer", help="Optional assigned_preparer initials/name")
 
     p_q = sub.add_parser("queue-refresh", help="Flag client_workflow.refresh_pending = 1")
-    p_q.add_argument("qbo_id", help="QBO Customer ID")
+    p_q.add_argument("qbo_ids", nargs="+", help="One or more QBO Customer IDs")
 
     p_pa = sub.add_parser("set-pa-flag", help="Set or clear client_workflow.pa_event_pending")
     p_pa.add_argument("qbo_id", help="QBO Customer ID")
@@ -919,7 +947,7 @@ def main() -> None:
         "reset-client",
         help="Purge cached extractions & reconciliation and re-queue for mining",
     )
-    p_reset.add_argument("qbo_id", help="QBO Customer ID")
+    p_reset.add_argument("qbo_ids", nargs="+", help="One or more QBO Customer IDs")
 
     p_del = sub.add_parser("delete-client", help="Cascade-delete a client from all tables")
     p_del.add_argument("qbo_id", help="QBO Customer ID")
@@ -974,7 +1002,7 @@ def main() -> None:
         elif args.cmd == "set-stage":
             cmd_set_stage(conn, str(args.qbo_id).strip(), tax_year, args.stage, args.preparer)
         elif args.cmd == "queue-refresh":
-            cmd_queue_refresh(conn, str(args.qbo_id).strip(), tax_year)
+            cmd_queue_refresh(conn, args.qbo_ids, tax_year)
         elif args.cmd == "set-pa-flag":
             cmd_set_pa_flag(conn, str(args.qbo_id).strip(), tax_year, args.value)
         elif args.cmd == "clear-error":
@@ -995,7 +1023,7 @@ def main() -> None:
             key = args.item_key.strip() if args.item_key else None
             cmd_clear_annotation(conn, str(args.qbo_id).strip(), tax_year, key, args.all)
         elif args.cmd == "reset-client":
-            cmd_reset_client(conn, str(args.qbo_id).strip(), tax_year)
+            cmd_reset_client(conn, args.qbo_ids, tax_year)
         elif args.cmd == "delete-client":
             cmd_delete_client(conn, str(args.qbo_id).strip(), tax_year, args.yes)
     finally:

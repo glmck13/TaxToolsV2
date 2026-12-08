@@ -144,6 +144,8 @@ def render_archival_workpaper_html(payload: dict, archived_by: str, archived_at:
         ann = ex.get("annotation") or {}
         url = ex.get("sp_url")
         fp = ex.get("file_path") or ""
+        pg = ex.get("page")
+        file_label = f"{fp} (p. {pg})" if pg else fp
         link_html = (
             f'<a class="doc-link" href="{_esc(url)}" target="_blank" rel="noopener">{_esc(fp)}</a>'
             if url

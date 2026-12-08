@@ -87,6 +87,13 @@ HARD_BLOCKER_DOC_TYPES = {
 }
 
 
+def build_extra_item_key(file_path: str, page: Optional[int] = None) -> str:
+    """Canonical `preparer_annotations.item_key` builder for extra/promoted uploads."""
+    if isinstance(page, int) and page > 0:
+        return f"extra:{file_path}#p{page}"
+    return f"extra:{file_path}"
+
+
 # =============================================================================
 # CONFIGURATION & TIME HELPERS
 # =============================================================================
@@ -391,10 +398,10 @@ def recompute_effective_reconciliation_stats(
             except (ValueError, IndexError):
                 continue
         elif key.startswith("extra:"):
-            extra_path = key.split(":", 1)[1]
-            extra_overrides[extra_path] = ms
+            extra_suffix = key.split(":", 1)[1]
+            extra_overrides[extra_suffix] = ms
             if ms == PROMOTED_EXTRA_STATUS:
-                promoted_extras.add(extra_path)
+                promoted_extras.add(extra_suffix)
 
     recon = json.loads(recon_row["reconciliation_json"])
     checklist_source = str(recon.get("checklist_source") or "proconnect").strip().lower()
@@ -412,8 +419,14 @@ def recompute_effective_reconciliation_stats(
                 else None
             )
         )
+        promoted_page = (
+            matched_raw[0].get("page")
+            if origin == "auto_promoted" and matched_raw
+            else None
+        )
         if origin == "auto_promoted" and promoted_path:
-            override_status = extra_overrides.get(promoted_path)
+            promoted_suffix = build_extra_item_key(promoted_path, promoted_page).split(":", 1)[1]
+            override_status = extra_overrides.get(promoted_suffix) or extra_overrides.get(promoted_path)
         else:
             override_status = slot_overrides.get(idx)
         s["effective_status"] = override_status or s.get("status") or "Missing"
@@ -421,7 +434,10 @@ def recompute_effective_reconciliation_stats(
     remaining_extras = []
     for ex in recon.get("extra_or_unmatched_uploads") or []:
         fp = ex.get("file_path") or ""
-        if fp in promoted_extras:
+        raw_pg = ex.get("page")
+        ex_page = raw_pg if isinstance(raw_pg, int) and raw_pg > 0 else None
+        ex_suffix = build_extra_item_key(fp, ex_page).split(":", 1)[1]
+        if ex_suffix in promoted_extras or (ex_page is None and fp in promoted_extras):
             slots.append(
                 {
                     "slot_index": len(slots),
@@ -579,7 +595,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_queue
 ON client_workflow (tax_year, refresh_pending, pa_event_pending, lifecycle_stage);
 
 -- 4. CGI-owned: Preparer verification checkmarks, overrides, and notes
---    item_key format: 'slot:<slot_index>' or 'extra:<file_path>'
+--    item_key format: 'slot:<slot_index>' or 'extra:<file_path>[#p<page>]'
 CREATE TABLE IF NOT EXISTS preparer_annotations (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,

@@ -14,7 +14,8 @@ Requires an active row in `engaged_clients` for (qbo_id, tax_year) and merges:
 import json
 import os
 import posixpath
-from typing import Dict, Optional
+import re
+from typing import Dict, List, Optional
 from urllib.parse import quote, urlparse
 
 from uber_core import (
@@ -32,6 +33,87 @@ from uber_core import (
 DEFAULT_SP_SITE_URL = "https://tarrantadvisors.sharepoint.com/sites/Company"
 DEFAULT_SP_LIB_NAME = "Shared Documents"
 PROMOTED_EXTRA_STATUSES = {"Matched"}
+
+ROLLUP_LABEL_MAP = {
+    "wages": "Wages",
+    "interest": "Interest",
+    "ord dividends": "Ord Dividends",
+    "qual dividends": "Qual Dividends",
+    "cap gain dist": "Cap Gain Dist",
+    "gross dist": "Gross Dist",
+    "taxable amt": "Taxable Amt",
+    "ssa benefits": "SSA Benefits",
+    "nonemp comp": "Nonemp Comp",
+    "net income": "Net Income",
+    "mortgage int": "Mortgage Int",
+    "prop tax": "Prop Tax",
+    "tuition paid": "Tuition Paid",
+    "fed withheld": "Fed Withheld",
+    "state withheld": "State Withheld",
+}
+_CURRENCY_RE = re.compile(
+    r"^\(?-?\$?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\)?$"
+)
+
+
+def _build_extra_item_key(file_path: str, page: Optional[int] = None) -> str:
+    if isinstance(page, int) and page > 0:
+        return f"extra:{file_path}#p{page}"
+    return f"extra:{file_path}"
+
+
+def _parse_dollar_amount(raw_val: str) -> Optional[float]:
+    if not raw_val:
+        return None
+    s = str(raw_val).strip()
+    is_neg = s.startswith("-") or (s.startswith("(") and s.endswith(")"))
+    m = _CURRENCY_RE.match(s)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1).replace(",", ""))
+        return -val if is_neg else val
+    except ValueError:
+        return None
+
+
+def _compute_financial_rollup(merged_slots: List[dict], merged_extras: List[dict]) -> dict:
+    totals: Dict[str, float] = {}
+
+    def _accumulate(nuggets: List[dict]) -> None:
+        for ng in nuggets or []:
+            if not isinstance(ng, dict):
+                continue
+            canon = ROLLUP_LABEL_MAP.get((ng.get("label") or "").strip().lower())
+            if not canon:
+                continue
+            amt = _parse_dollar_amount(ng.get("value") or "")
+            if amt is not None:
+                totals[canon] = round(totals.get(canon, 0.0) + amt, 2)
+
+    for slot in merged_slots:
+        if slot.get("effective_status") in {"Matched", "Partial"}:
+            _accumulate(slot.get("mined_nuggets") or [])
+
+    for ex in merged_extras:
+        if (ex.get("preparer_bucket") or "") in {"Tax_Supporting", "Medical_Itemized"}:
+            _accumulate(ex.get("mined_nuggets") or [])
+
+    ordered_keys = [
+        k for k in dict.fromkeys(ROLLUP_LABEL_MAP.values()) if abs(totals.get(k, 0.0)) >= 0.005
+    ]
+    ordered_totals = {k: totals[k] for k in ordered_keys}
+    if not ordered_totals:
+        return {"totals": {}, "formatted_summary": ""}
+
+    parts = [
+        f"{k} -${abs(v):,.2f}" if v < 0 else f"{k} ${v:,.2f}"
+        for k, v in ordered_totals.items()
+    ]
+    return {
+        "totals": ordered_totals,
+        "formatted_summary": "Key Totals: " + " · ".join(parts),
+    }
 
 
 def build_smart_sp_url(
@@ -176,6 +258,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "archived_by": None,
             },
             "executive_summary": "This client has signed their engagement and is queued for initial SharePoint scanning. Click 'Request Re-Scan' to prioritize extraction on the next daemon cycle.",
+            "financial_rollup": {"totals": {}, "formatted_summary": ""},
             "checklist_slots": [],
             "extra_uploads": [],
         }
@@ -211,8 +294,13 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 else None
             )
         )
+        promoted_page = (
+            matched_raw[0].get("page")
+            if origin == "auto_promoted" and matched_raw
+            else None
+        )
         ann_key = (
-            f"extra:{promoted_path}"
+            _build_extra_item_key(promoted_path, promoted_page)
             if (origin == "auto_promoted" and promoted_path)
             else f"slot:{idx}"
         )
@@ -287,14 +375,17 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
     merged_extras = []
     for ex in recon.get("extra_or_unmatched_uploads") or []:
         fp = ex.get("file_path") or ""
+        raw_pg = ex.get("page")
+        ex_page = raw_pg if isinstance(raw_pg, int) and raw_pg > 0 else None
         container_fp = fp.split(" -> ", 1)[0].strip()
         uid = (
             ex.get("sp_unique_id")
             or uid_by_path.get(fp)
             or uid_by_path.get(container_fp)
         )
+        ann_key = _build_extra_item_key(fp, ex_page)
         ann = ann_by_key.get(
-            f"extra:{fp}",
+            ann_key,
             {
                 "is_verified": False,
                 "manual_status": None,
@@ -303,7 +394,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "updated_at": None,
             },
         )
-        sp_url = build_smart_sp_url(sp_folder, fp, uid)
+        sp_url = build_smart_sp_url(sp_folder, fp, uid, page=ex_page)
 
         if ann["manual_status"] in PROMOTED_EXTRA_STATUSES:
             next_idx = (
@@ -322,7 +413,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                     "matched_files": [
                         {
                             "rel_path": fp,
-                            "page": None,
+                            "page": ex_page,
                             "sp_unique_id": uid,
                             "sp_url": sp_url,
                         }
@@ -339,6 +430,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
         merged_extras.append(
             {
                 "file_path": fp,
+                "page": ex_page,
                 "preparer_bucket": ex.get("preparer_bucket") or "Tax_Supporting",
                 "detected_summary": ex.get("detected_summary") or "",
                 "suggested_filename": ex.get("suggested_filename") or fp,
@@ -356,6 +448,15 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
         merged_extras,
         checklist_source=checklist_source,
     )
+
+    financial_rollup = _compute_financial_rollup(merged_slots, merged_extras)
+    exec_summary = (recon.get("executive_summary") or "").strip()
+    if financial_rollup["formatted_summary"] and "Key Totals:" not in exec_summary:
+        exec_summary = (
+            f"{exec_summary} {financial_rollup['formatted_summary']}".strip()
+            if exec_summary
+            else financial_rollup["formatted_summary"]
+        )
 
     archived_uid = wf_row["archived_sp_unique_id"]
 
@@ -384,7 +485,8 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             "archived_at": wf_row["archived_at"],
             "archived_by": wf_row["archived_by"],
         },
-        "executive_summary": recon.get("executive_summary") or "",
+        "executive_summary": exec_summary,
+        "financial_rollup": financial_rollup,
         "checklist_slots": merged_slots,
         "extra_uploads": merged_extras,
     }

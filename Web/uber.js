@@ -39,6 +39,14 @@
       .replace(/'/g, "&#39;");
   }
 
+  function buildExtraItemKey(filePath, page = null) {
+    const pg = Number(page);
+    if (Number.isInteger(pg) && pg > 0) {
+      return `extra:${filePath}#p${pg}`;
+    }
+    return `extra:${filePath}`;
+  }
+
   function showToast(msg) {
     const el = $("toast");
     el.textContent = msg;
@@ -538,9 +546,13 @@
           s.origin === "manual_promoted" && Boolean(s.promoted_from_path);
         const isAutoPromoted =
           s.origin === "auto_promoted" && Boolean(s.promoted_from_path);
+        const promotedPage =
+          Array.isArray(s.matched_files) && s.matched_files[0]
+            ? s.matched_files[0].page
+            : null;
         const itemKey =
           isManualPromoted || isAutoPromoted
-            ? `extra:${s.promoted_from_path}`
+            ? buildExtraItemKey(s.promoted_from_path, promotedPage)
             : `slot:${s.slot_index}`;
         const isOverride =
           !isManualPromoted &&
@@ -574,7 +586,9 @@
           : "";
 
         const primaryControlHtml = isManualPromoted
-          ? `<button class="btn btn-sm demote-extra-btn" data-file-path="${escapeHtml(
+          ? `<button class="btn btn-sm demote-extra-btn" data-item-key="${escapeHtml(
+              itemKey
+            )}" data-file-path="${escapeHtml(
               s.promoted_from_path
             )}" type="button">Remove from Checklist</button>`
           : `<select class="slot-override-select" data-item-key="${escapeHtml(itemKey)}" style="font-size:11px;padding:3px 6px;">
@@ -673,12 +687,13 @@
     $("extrasTableBody").innerHTML = filtered
       .map((ex) => {
         const ann = ex.annotation || {};
-        const itemKey = `extra:${ex.file_path}`;
+        const itemKey = buildExtraItemKey(ex.file_path, ex.page);
+        const fileLabel = ex.page ? `${ex.file_path} (p. ${ex.page})` : ex.file_path;
         const fileLink = ex.sp_url
           ? `<a class="doc-link" href="${escapeHtml(
               ex.sp_url
-            )}" target="_blank" rel="noopener">${escapeHtml(ex.file_path)}</a>`
-          : escapeHtml(ex.file_path);
+            )}" target="_blank" rel="noopener">${escapeHtml(fileLabel)}</a>`
+          : escapeHtml(fileLabel);
 
         const flagHtml = ex.flag
           ? `<div style="margin-top:4px;"><span class="badge badge-blocked">${escapeHtml(
@@ -696,7 +711,9 @@
           ? ""
           : `
             <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;" class="no-print">
-              <button class="btn btn-sm promote-extra-btn" data-file-path="${escapeHtml(
+              <button class="btn btn-sm promote-extra-btn" data-item-key="${escapeHtml(
+                itemKey
+              )}" data-file-path="${escapeHtml(
                 ex.file_path
               )}" type="button">+ Promote to Checklist</button>
               <button class="btn btn-sm toggle-note-btn" data-item-key="${escapeHtml(
@@ -960,19 +977,23 @@
 
     $("clientView").addEventListener("click", (e) => {
       if (e.target.classList.contains("promote-extra-btn")) {
-        const fp = e.target.dataset.filePath;
-        if (fp) {
+        const key =
+          e.target.dataset.itemKey ||
+          (e.target.dataset.filePath ? `extra:${e.target.dataset.filePath}` : "");
+        if (key) {
           saveItemAnnotation(
-            `extra:${fp}`,
+            key,
             { manual_status: "Matched" },
             "Promoted document to checklist."
           );
         }
       } else if (e.target.classList.contains("demote-extra-btn")) {
-        const fp = e.target.dataset.filePath;
-        if (fp) {
+        const key =
+          e.target.dataset.itemKey ||
+          (e.target.dataset.filePath ? `extra:${e.target.dataset.filePath}` : "");
+        if (key) {
           saveItemAnnotation(
-            `extra:${fp}`,
+            key,
             { manual_status: null },
             "Returned document to Additional Uploads."
           );

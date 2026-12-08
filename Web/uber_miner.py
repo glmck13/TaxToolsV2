@@ -37,7 +37,7 @@ import threading
 import time
 import warnings
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Set, Tuple
 
 import docx
 import extract_msg
@@ -61,6 +61,14 @@ from uber_core import (
 )
 
 try:
+    from uber_core import HARD_BLOCKER_DOC_TYPES
+except ImportError:
+    HARD_BLOCKER_DOC_TYPES = {
+        "W2", "W-2", "1099-R", "1099-B", "1099-NEC", "1099-MISC",
+        "1099-K", "1099-G", "1099-INT", "1099-DIV", "SSA-1099", "K-1",
+    }
+
+try:
     from PIL import Image
     import pillow_heif
 
@@ -75,8 +83,8 @@ pymupdf.TOOLS.mupdf_display_errors(False)
 # =============================================================================
 # CONSTANTS & FILTERS
 # =============================================================================
-EXTRACTION_VERSION = "v2"
-PROMPT_VERSION = "v2"
+EXTRACTION_VERSION = "v3"
+PROMPT_VERSION = "v3"
 MAX_WORKERS = 5
 MAX_FOLDER_SNIPPET_CHARS = 75_000
 MIN_NATIVE_PDF_CHARS = 150
@@ -109,23 +117,7 @@ TAX_SOFTWARE_EXT_PATTERN = re.compile(r"^\.(?:tax|t)20\d{2}$", re.IGNORECASE)
 
 ARCHIVAL_WORKPAPER_PATTERN = re.compile(r"^_TA_Workpaper_Summary_20\d{2}\.html$", re.IGNORECASE)
 
-INTERNAL_FIRM_WORKPAPER_PATTERN = re.compile(
-    r"(?:^bu(?:\s+(?:20)?\d{2})?(?:\s+updated)?$"
-    r"|^bu\s+calculations\b"
-    r"|^summary$"
-    r"|\bnot\s+needed\b"
-    r"|\bworkpaper(?:s)?\b"
-    r"|\bchecklist\b"
-    r"|\borganizer\b"
-    r"|\bsummary\s+of\s+tax\s+return\b"
-    r"|\btax\s+return\s+summary\b"
-    r"|\bclient\s+copy\b)",
-    re.IGNORECASE,
-)
-INTERNAL_INVOICE_PATTERN = re.compile(
-    r"^(?:tax\s+advisor\s+)?invoice\s+\d+\b",
-    re.IGNORECASE,
-)
+# Lean, high-confidence firm artifact filters (avoids false positives on client files)
 INTERNAL_AGREEMENT_PATTERN = re.compile(
     r"(?:\b(?:tarrant|tarant)\b.*\b(?:agreement|engag?ement)\b"
     r"|\b(?:ta|tax(?:\s+services?)?)\s+(?:agreement|engag?ement)\b"
@@ -134,16 +126,12 @@ INTERNAL_AGREEMENT_PATTERN = re.compile(
     r"|\b7216\s+consent\b)",
     re.IGNORECASE,
 )
-INTERNAL_QUESTIONNAIRE_PATTERN = re.compile(
-    r"(?:\b(?:bu|organizer|missing)\s+questionnaire\b|^copy\s+of\s+questionnaire\b)",
-    re.IGNORECASE,
-)
 
 PREPARED_RETURN_FILENAME_PATTERN = re.compile(
     r"(?:\b(?:20\d{2}\s+)?(?:federal|state|us|[a-z]{2})?\s*(?:tax|atx)\s+returns?\b"
     r"|\bamended\s+returns?\b"
-    r"|\bform\s+1040\b"
-    r"|\be\s*signatures?\b"
+    r"|\bform\s+1040(?:\s*(?:sr|nr|x))?\b(?!\s*(?:es|v)\b)"
+    r"|\b(?:tax|return|8879|e\s*file)\s+e\s*signatures?\b"
     r"|^(?:us|federal|[a-z]{2})\s+signature\s+form\s+for\b"
     r"|^complete\s+return\s+for\b"
     r"|\be\s*file\s+(?:authorization|signature|form)\b)",
@@ -160,21 +148,20 @@ K1_GUARD_PATTERN = re.compile(r"\bk\s*1\b", re.IGNORECASE)
 PRUNE_DIR_PREFIXES = (
     "previous year",
     "z - previous year",
-    "not needed",
     "prior year",
-    "old",
-    "archive",
-    "draft",
     "final return",
     "tax return",
     "agreements & invoices",
     "agreements and invoices",
-    "invoices",
     "_organized",
     ".",
 )
 
 YEAR_TOKEN_PATTERN = re.compile(r"\b(20\d{2})\b")
+STANDALONE_YEAR_DIR_PATTERN = re.compile(
+    r"^(?:20\d{2}|ty\s*20\d{2}|tax\s+year\s+20\d{2})$",
+    re.IGNORECASE,
+)
 BOILERPLATE_CHECKLIST_PHRASE = "need to share something else not listed"
 
 SSN_PATTERN = re.compile(r"\b\d{3}[\s-]?\d{2}[\s-]?\d{4}\b")
@@ -202,6 +189,30 @@ TAX_FORM_PAGE_PATTERN = re.compile(
     r"MORTGAGE\s+INTEREST\s+STATEMENT|TUITION\s+STATEMENT|"
     r"DISTRIBUTIONS\s+FROM\s+PENSIONS|PAYER'S\s+TIN|RECIPIENT'S\s+TIN)\b",
     re.IGNORECASE,
+)
+
+DISTINCT_FORM_HEADER_PATTERNS: List[Tuple[str, re.Pattern]] = [
+    ("1099-DIV", re.compile(r"\b1099-?DIV\b", re.IGNORECASE)),
+    ("1099-INT", re.compile(r"\b1099-?INT\b", re.IGNORECASE)),
+    ("1099-R", re.compile(r"\b1099-?R\b", re.IGNORECASE)),
+    ("1099-OID", re.compile(r"\b1099-?OID\b", re.IGNORECASE)),
+    ("1099-MISC", re.compile(r"\b1099-?MISC\b", re.IGNORECASE)),
+    ("1099-NEC", re.compile(r"\b1099-?NEC\b", re.IGNORECASE)),
+    ("1099-B", re.compile(r"\b1099-?B\b|PROCEEDS\s+FROM\s+BROKER", re.IGNORECASE)),
+    ("SUPPLEMENTAL", re.compile(r"\bSUPPLEMENTAL\s+(?:TAX\s+)?INFORMATION\b", re.IGNORECASE)),
+]
+
+SHEET_TOTAL_KEYWORDS = (
+    "total",
+    "net income",
+    "net profit",
+    "net loss",
+    "gross",
+    "schedule c",
+    "schedule e",
+    "taxable",
+    "withheld",
+    "summary",
 )
 
 AUTO_PROMOTE_FORM_PATTERNS: List[Tuple[str, re.Pattern]] = [
@@ -232,10 +243,10 @@ DI_READ_COST_PER_PAGE = 0.0015
 # =============================================================================
 class MinedNugget(BaseModel):
     label: str = Field(
-        description="Short field label for tax prep (e.g., 'Payer', 'Account', 'Gross Dist', 'Fed Withheld', 'Wages', 'Interest', 'Code')"
+        description="Standardized field label (e.g., 'Payer', 'Recipient', 'Wages', 'Interest', 'Ord Dividends', 'Qual Dividends', 'Gross Dist', 'Taxable Amt', 'Mortgage Int', 'Fed Withheld', 'State Withheld', 'Net Income', 'Account', 'Code')"
     )
     value: str = Field(
-        description="Extracted non-PII value (e.g., '$20,000.00', '***1403', 'Code 7')"
+        description="Extracted non-PII value (e.g., '$20,000.00', 'Fidelity', 'Taxpayer', '***1403', 'Code 7')"
     )
 
 
@@ -283,6 +294,10 @@ class ChecklistSlotResult(BaseModel):
 class ExtraUploadItem(BaseModel):
     file_index: int = Field(description="Zero-based file_index from UPLOADED ARTIFACTS")
     file_path: str = Field(description="Exact file_path from UPLOADED ARTIFACTS")
+    page: Optional[int] = Field(
+        None,
+        description="1-based page number if this entry represents a specific unmatched page inside a multi-form PDF; otherwise null",
+    )
     preparer_bucket: Literal["Tax_Supporting", "Medical_Itemized", "Ignore_Admin"] = Field(
         description="Tax_Supporting for property taxes, 529, est. tax payments, 1099-LTC, settlement sheets; Medical_Itemized for medical/pharmacy/COBRA; Ignore_Admin for logs, unsigned POAs, prior returns"
     )
@@ -314,7 +329,7 @@ class ClientReconciliationResult(BaseModel):
     checklist_results: List[ChecklistSlotResult]
     extra_or_unmatched_uploads: List[ExtraUploadItem] = Field(
         default=[],
-        description="Every uploaded file_index not used in checklist_results, in ascending file_index order",
+        description="Every uploaded file_index (or unmatched page of a multi-form PDF) not used in checklist_results, in ascending file_index order",
     )
     executive_summary: str = Field(
         description="2-sentence overview of key missing or problematic items"
@@ -697,26 +712,16 @@ def is_os_temp_or_hidden_name(name: str) -> bool:
 
 def get_filename_skip_reason(name: str, skip_internal_firm_docs: bool = True) -> Optional[str]:
     clean = _sanitize_display_path(name).strip()
-    lower = clean.lower()
     if is_os_temp_or_hidden_name(clean):
         return "OS hidden/temp file"
     if ARCHIVAL_WORKPAPER_PATTERN.match(clean):
         return "Filtered: archival workpaper artifact"
     if skip_internal_firm_docs:
-        if lower.startswith("111 ") or re.match(r"^log[\s_\-].*\.xlsx?$", lower):
-            return "Filtered: internal firm log/workpaper"
         norm = _normalize_tokens(name)
         if FORM_8879_PATTERN.search(norm) and not TAX_SOURCE_FORM_GUARD_PATTERN.search(norm):
             return "Filtered: Form 8879 e-file authorization"
-        m_wp = INTERNAL_FIRM_WORKPAPER_PATTERN.search(norm)
-        if m_wp:
-            return f"Filtered: matched '{m_wp.group(0).strip().lower()}' rule"
-        if INTERNAL_INVOICE_PATTERN.search(norm):
-            return "Filtered: firm invoice"
         if INTERNAL_AGREEMENT_PATTERN.search(norm):
             return "Filtered: engagement/consent agreement"
-        if INTERNAL_QUESTIONNAIRE_PATTERN.search(norm):
-            return "Filtered: tax organizer/questionnaire"
         if PREPARED_RETURN_FILENAME_PATTERN.search(norm) and not K1_GUARD_PATTERN.search(norm):
             return "Filtered: prepared tax return / signature form"
     return None
@@ -731,9 +736,10 @@ def get_subdir_prune_reason(dirname: str, target_year: str) -> Optional[str]:
     for prefix in PRUNE_DIR_PREFIXES:
         if lower.startswith(prefix):
             return f"matched folder prefix '{prefix}'"
-    years_in_name = set(YEAR_TOKEN_PATTERN.findall(lower))
-    if years_in_name and str(target_year).strip() not in years_in_name:
-        return f"different tax year ({', '.join(sorted(years_in_name))})"
+    if STANDALONE_YEAR_DIR_PATTERN.match(lower):
+        years_in_name = set(YEAR_TOKEN_PATTERN.findall(lower))
+        if years_in_name and str(target_year).strip() not in years_in_name:
+            return f"different tax year ({', '.join(sorted(years_in_name))})"
     return None
 
 
@@ -891,7 +897,14 @@ def discover_client_files(
 def strip_boilerplate_instructions(text: str) -> str:
     if not text:
         return ""
-    return IRS_INSTRUCTIONS_BLOCK_PATTERN.sub(" [IRS Instructions Omitted] ", text)
+
+    def _replace_if_no_dollars(match: re.Match) -> str:
+        block = match.group(0)
+        if re.search(r"\$\s*\d", block):
+            return block
+        return " [IRS Instructions Omitted] "
+
+    return IRS_INSTRUCTIONS_BLOCK_PATTERN.sub(_replace_if_no_dollars, text)
 
 
 def _truncate_head_tail(text: str, max_chars: int) -> str:
@@ -985,61 +998,106 @@ def convert_image_to_jpeg(data: bytes, source_ext: str) -> bytes:
         return buf.getvalue()
 
 
+def _format_sheet_rows_with_totals(non_empty_rows: List[Tuple[int, str]]) -> List[str]:
+    """
+    Formats non-empty spreadsheet rows preserving top headers/entries (first 8),
+    bottom summary/totals (last 10), and any intermediate row containing tax/total keywords.
+    """
+    total_rows = len(non_empty_rows)
+    if total_rows <= 22:
+        return [r_text for _, r_text in non_empty_rows]
+
+    head_slice = non_empty_rows[:8]
+    tail_slice = non_empty_rows[-10:]
+    kept_indices = {idx for idx, _ in head_slice} | {idx for idx, _ in tail_slice}
+
+    keyword_hits: List[Tuple[int, str]] = []
+    for idx, r_text in non_empty_rows[8:-10]:
+        lower_r = r_text.lower()
+        if any(kw in lower_r for kw in SHEET_TOTAL_KEYWORDS):
+            keyword_hits.append((idx, r_text))
+            kept_indices.add(idx)
+            if len(keyword_hits) >= 8:
+                break
+
+    out = [r_text for _, r_text in head_slice]
+    if keyword_hits:
+        out.append("... [Key Total Rows] ...")
+        out.extend(r_text for _, r_text in keyword_hits)
+    omitted = total_rows - len(kept_indices)
+    if omitted > 0:
+        out.append(f"... [{omitted} rows omitted] ...")
+    out.extend(r_text for _, r_text in tail_slice)
+    return out
+
+
 def inspect_spreadsheet_bytes(data: bytes, ext: str) -> str:
     lines = []
     if ext == ".csv":
         text = data.decode("utf-8", errors="replace")
-        for line in text.splitlines()[:25]:
-            if line.strip():
-                lines.append(line.strip())
+        non_empty = [
+            (i, line.strip())
+            for i, line in enumerate(text.splitlines())
+            if line.strip()
+        ]
+        lines.append(f"CSV Rows: {len(non_empty)}")
+        if len(non_empty) <= 32:
+            lines.extend(r_text for _, r_text in non_empty)
+        else:
+            lines.extend(r_text for _, r_text in non_empty[:20])
+            lines.append(f"... [{len(non_empty) - 30} rows omitted] ...")
+            lines.extend(r_text for _, r_text in non_empty[-10:])
     elif ext == ".xls":
         book = xlrd.open_workbook(file_contents=data)
         lines.append(f"Sheets: {', '.join(book.sheet_names())}")
-        for sheet_name in book.sheet_names()[:4]:
+        for sheet_name in book.sheet_names()[:8]:
             sheet = book.sheet_by_name(sheet_name)
-            lines.append(f"[{sheet_name}]")
-            row_count = 0
+            lines.append(f"[{sheet_name}] ({sheet.nrows} rows)")
+            non_empty_rows: List[Tuple[int, str]] = []
             for r_idx in range(sheet.nrows):
                 vals = [
                     str(sheet.cell_value(r_idx, c_idx)).strip()
-                    for c_idx in range(min(sheet.ncols, 8))
+                    for c_idx in range(min(sheet.ncols, 12))
                     if str(sheet.cell_value(r_idx, c_idx)).strip()
                 ]
                 if vals:
-                    lines.append(" | ".join(vals))
-                    row_count += 1
-                if row_count >= 12:
-                    break
+                    non_empty_rows.append((r_idx, " | ".join(vals)))
+            lines.extend(_format_sheet_rows_with_totals(non_empty_rows))
     else:
         wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         try:
             lines.append(f"Sheets: {', '.join(wb.sheetnames)}")
-            for sheet_name in wb.sheetnames[:4]:
+            for sheet_name in wb.sheetnames[:8]:
                 ws = wb[sheet_name]
-                lines.append(f"[{sheet_name}]")
-                row_count = 0
-                for row in ws.iter_rows(values_only=True):
+                non_empty_rows = []
+                for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
                     vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
                     if vals:
-                        lines.append(" | ".join(vals[:8]))
-                        row_count += 1
-                    if row_count >= 12:
-                        break
+                        non_empty_rows.append((r_idx, " | ".join(vals[:12])))
+                lines.append(f"[{sheet_name}] ({len(non_empty_rows)} non-empty rows)")
+                lines.extend(_format_sheet_rows_with_totals(non_empty_rows))
         finally:
             wb.close()
-    return scrub_pii_text("\n".join(lines), max_chars=2500)
+    return scrub_pii_text("\n".join(lines), max_chars=4500)
 
 
 def inspect_docx_bytes(data: bytes) -> str:
     try:
         doc = docx.Document(io.BytesIO(data))
-        parts = [p.text.strip() for p in doc.paragraphs[:40] if p.text and p.text.strip()]
-        for table in doc.tables[:4]:
-            for row in table.rows[:12]:
+        parts = [p.text.strip() for p in doc.paragraphs[:80] if p.text and p.text.strip()]
+        for table in doc.tables[:10]:
+            non_empty_trows = []
+            for r_idx, row in enumerate(table.rows):
                 cells = [c.text.strip() for c in row.cells if c.text and c.text.strip()]
                 if cells:
-                    parts.append(" | ".join(cells[:8]))
-        return scrub_pii_text("\n".join(parts), max_chars=4000)
+                    non_empty_trows.append((r_idx, " | ".join(cells[:10])))
+            if len(non_empty_trows) <= 20:
+                parts.extend(r_text for _, r_text in non_empty_trows)
+            else:
+                parts.extend(r_text for _, r_text in non_empty_trows[:15])
+                parts.append(f"... [{len(non_empty_trows) - 20} table rows omitted] ...")
+                parts.extend(r_text for _, r_text in non_empty_trows[-5:])
+        return scrub_pii_text("\n".join(parts), max_chars=5500)
     except Exception as e:
         return f"DOCX parse error: {e}"
 
@@ -1188,20 +1246,49 @@ def _select_smart_pdf_pages(
     if page_count <= 25:
         return list(range(1, page_count + 1))
 
-    selected_pages = [1]
-    has_selectable_text = bool((doc[0].get_text("text") or "").strip())
+    # For consolidated brokerage packets, always preserve Pages 1-5 (composite summary)
+    base_pages = list(range(1, min(page_count, 5) + 1)) if is_consolidated_brokerage else [1]
+    selected_set = set(base_pages)
+    has_selectable_text = any(
+        bool((doc[p - 1].get_text("text") or "").strip()) for p in base_pages
+    )
 
-    for idx in range(1, page_count):
+    priority_pages: List[int] = []
+    secondary_pages: List[int] = []
+    seen_form_types: Set[str] = set()
+    b_detail_count = 0
+
+    for idx in range(len(base_pages), page_count):
+        pno = idx + 1
         p_text = doc[idx].get_text("text") or ""
         if p_text.strip():
             has_selectable_text = True
-        if TAX_FORM_PAGE_PATTERN.search(p_text):
-            selected_pages.append(idx + 1)
-            if len(selected_pages) >= 40:
+        if not TAX_FORM_PAGE_PATTERN.search(p_text):
+            continue
+
+        matched_form_label: Optional[str] = None
+        for f_label, f_pat in DISTINCT_FORM_HEADER_PATTERNS:
+            if f_pat.search(p_text):
+                matched_form_label = f_label
                 break
 
-    if len(selected_pages) > 1:
-        return selected_pages
+        if matched_form_label and matched_form_label not in seen_form_types:
+            seen_form_types.add(matched_form_label)
+            priority_pages.append(pno)
+        elif matched_form_label == "1099-B":
+            if b_detail_count < 3:
+                b_detail_count += 1
+                secondary_pages.append(pno)
+        else:
+            secondary_pages.append(pno)
+
+    for pno in priority_pages + secondary_pages:
+        if len(selected_set) >= 40:
+            break
+        selected_set.add(pno)
+
+    if len(selected_set) > len(base_pages):
+        return sorted(selected_set)
 
     if is_consolidated_brokerage:
         return list(range(1, min(page_count, 25) + 1))
@@ -1500,6 +1587,33 @@ def analyze_with_document_intelligence_read(
 # =============================================================================
 # RECURSIVE FILE PROCESSOR
 # =============================================================================
+class InFlightDeduplicator:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._inflight: Dict[str, threading.Event] = {}
+        self._results: Dict[str, Tuple[List[dict], int, float]] = {}
+
+    def acquire_or_wait(self, sha256: str) -> Tuple[bool, Optional[Tuple[List[dict], int, float]]]:
+        with self._lock:
+            if sha256 in self._results:
+                return False, self._results[sha256]
+            event = self._inflight.get(sha256)
+            if event is None:
+                self._inflight[sha256] = threading.Event()
+                return True, None
+        event.wait()
+        with self._lock:
+            return False, self._results.get(sha256)
+
+    def complete(self, sha256: str, outcome: Optional[Tuple[List[dict], int, float]]):
+        with self._lock:
+            if outcome is not None:
+                self._results[sha256] = outcome
+            event = self._inflight.pop(sha256, None)
+        if event is not None:
+            event.set()
+
+
 def process_file_bytes(
     rel_path: str,
     filename: str,
@@ -1701,33 +1815,6 @@ def _remap_cached_artifacts(
             rec_copy["sp_unique_id"] = sp_unique_id
         remapped.append(rec_copy)
     return remapped
-
-
-class InFlightDeduplicator:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._inflight: Dict[str, threading.Event] = {}
-        self._results: Dict[str, Tuple[List[dict], int, float]] = {}
-
-    def acquire_or_wait(self, sha256: str) -> Tuple[bool, Optional[Tuple[List[dict], int, float]]]:
-        with self._lock:
-            if sha256 in self._results:
-                return False, self._results[sha256]
-            event = self._inflight.get(sha256)
-            if event is None:
-                self._inflight[sha256] = threading.Event()
-                return True, None
-        event.wait()
-        with self._lock:
-            return False, self._results.get(sha256)
-
-    def complete(self, sha256: str, outcome: Optional[Tuple[List[dict], int, float]]):
-        with self._lock:
-            if outcome is not None:
-                self._results[sha256] = outcome
-            event = self._inflight.pop(sha256, None)
-        if event is not None:
-            event.set()
 
 
 def _is_fast_skip_extension(ext: str) -> bool:
@@ -1943,8 +2030,9 @@ CRITICAL RULES:
    - When identical content exists both as a standalone file and as an attachment inside an email (`.msg`/`.eml`, shown with ` -> ` in its path), ALWAYS prefer the standalone file as the primary `matched_files` or `Tax_Supporting` entry so its direct SharePoint viewer link opens the document directly, and classify the email-embedded copy as `Ignore_Admin`.
    - When multiple standalone files represent the exact same underlying tax document (e.g., a raw smartphone `.jpeg`/`.png`/`.heic` photo and a clean `.pdf` of the identical W-2, 1099, or 1098), ALWAYS select the cleanest, highest-fidelity searchable `.pdf` as the primary `matched_files` entry, and place the redundant image or copy in `extra_or_unmatched_uploads` classified as `Ignore_Admin`.
    - Reserve `superseded_file_indices` strictly for outdated, preliminary, draft, or corrected versions of a form (e.g., a preliminary or corrected brokerage 1099 replaced by a final 1099, or an older mortgage statement replaced by a year-end 1098).
-3. COMPLETE & DISJOINT FILE ACCOUNTING (0..N-1):
-   - Every uploaded file index (0..N-1) MUST appear either in `checklist_results` (`matched_files` or `superseded_file_indices`) OR in `extra_or_unmatched_uploads`—never omit an index and never place the same index in both places.
+3. COMPLETE & DISJOINT FILE/PAGE ACCOUNTING (0..N-1):
+   - Every uploaded file index (0..N-1) MUST appear either in `checklist_results` (`matched_files` or `superseded_file_indices`) OR in `extra_or_unmatched_uploads`—never omit an index.
+   - Multi-form "Shoebox PDF" rule: If a single scanned PDF contains distinct tax forms on separate pages (e.g., a W-2 on page 1 matched to a checklist slot, plus an unscheduled 1098 or property tax bill on page 5), match page 1 (`page: 1`) in `checklist_results` AND emit a separate entry in `extra_or_unmatched_uploads` for page 5 (`page: 5`) so no form buried in a combined scan is lost. For single-form files, leave `page: null` and never place the same `(file_index, page)` in both lists.
    - Any exact duplicate or format-converted copy of another uploaded file—whether it duplicates a matched checklist item OR duplicates another extra upload—MUST be classified as `Ignore_Admin` (never `Tax_Supporting` or `Medical_Itemized`). Only unique, non-redundant supporting tax or medical documents belong in `Tax_Supporting` or `Medical_Itemized`.
    - If a completed tax return copy, e-file signature authorization (Form 8879 / state 8879), internal preparer calculation sheet, unsigned POA/engagement draft, or system log file appears in the uploads, classify it as `Ignore_Admin` and never match it to a checklist slot.
 4. MULTI-FILE CHECKLIST SLOTS & ACCURATE PAGE PINNING:
@@ -1953,13 +2041,17 @@ CRITICAL RULES:
 5. TAX-YEAR & STATUS CLASSIFICATION:
    - `Matched`: Valid target-tax-year document(s) satisfying the checklist requirement.
    - `Partial`: Document matches the payer/type but is marked Preliminary, Draft, Incomplete, or covers only part of the year.
-   - `Wrong_Tax_Year`: Document is clearly for a prior or future tax year (e.g., a 2024 1098 uploaded for a 2025 checklist slot).
+   - `Wrong_Tax_Year`: Document is clearly for a prior or future tax year (e.g., a 2024 1098 uploaded for a 2026 checklist slot).
    - `Encrypted_Unreadable`: File is password-protected, encrypted, or illegible/corrupted.
    - `Missing`: No uploaded file satisfies the slot.
    - Substance Over Organizer Label: ProConnect checklists carry forward prior-year form labels. If an uploaded target-year document comes from the exact named payer/issuer and reports the same underlying income or deduction stream under an updated or adjacent IRS form type (e.g., nonemployee compensation, interest/dividends, or consolidated brokerage reporting), mark the slot `Matched` and note the actual form type in `notes` rather than marking it `Missing`.
-6. PRIORITIZE TAX DOLLAR FIGURES IN `mined_nuggets`:
-   - For every `Matched` or `Partial` checklist slot (and any `Tax_Supporting` or `Medical_Itemized` extra upload), extract up to 4–6 concise `{"label": "...", "value": "..."}` nuggets.
-   - ALWAYS extract primary tax dollar figures first (e.g., Box 1 Wages, Interest Income, Ordinary/Qualified Dividends, Mortgage Interest Paid, Gross Distribution, Federal/State Tax Withheld, Net Business/Rental Income) BEFORE administrative metadata like Borrower Name, Account Last-4, Distribution Code, or Tax Year.
+6. STANDARDIZED `mined_nuggets` FOR FAST TAX DATA ENTRY:
+   - For every `Matched` or `Partial` checklist slot (and any `Tax_Supporting` or `Medical_Itemized` extra upload), extract up to 6 concise `{"label": "...", "value": "..."}` nuggets using consistent labels:
+     1) `Payer`: Issuer/employer/lender/broker name (when clear).
+     2) `Recipient`: `Taxpayer` or `Spouse` (or first name) if distinguishable on joint returns.
+     3) Primary tax dollar boxes using exact standardized labels: `Wages` (W-2 Box 1), `Interest` (1099-INT Box 1), `Ord Dividends` (1099-DIV Box 1a), `Qual Dividends` (1099-DIV Box 1b), `Cap Gain Dist` (1099-DIV Box 2a), `Proceeds` / `Gain/Loss` (1099-B), `Gross Dist` (1099-R Box 1), `Taxable Amt` (1099-R Box 2a), `SSA Benefits` (SSA-1099 Box 5), `Nonemp Comp` (1099-NEC Box 1), `Mortgage Int` (1098 Box 1), `Prop Tax` (1098 Box 10 / tax bill), `Tuition Paid` (1098-T Box 1), `Net Income` (Schedule C/E).
+     4) Withholding & codes: `Fed Withheld`, `State Withheld`, `Code` (e.g., 1099-R Box 7), `Account` (masked `***1234`).
+   - Always place primary dollar figures and withholding ahead of administrative metadata.
 7. BLOCKER SEVERITY & EXTRA UPLOAD BUCKETS:
    - `blocker_severity` on checklist slots: Classify core income, retirement, entity, and business/rental slots (W-2, 1099-R/B/NEC/K/G/INT/DIV/MISC, SSA-1099, K-1, Schedule C/E income & expense records, preliminary brokerage packets) as `Hard_Blocker`. Classify deduction/credit slots (1098 mortgage interest, 1098-T tuition, charitable receipts, 1095-A health coverage) as `Soft_Deduction`.
    - `preparer_bucket` on `extra_or_unmatched_uploads`:
@@ -1967,7 +2059,7 @@ CRITICAL RULES:
      - `Medical_Itemized`: Unique medical/dental receipts, pharmacy summaries, hospital bills, or COBRA/insurance premium statements.
      - `Ignore_Admin`: Exact duplicates, format-converted copies of another upload, superseded/preliminary files not tied to a checklist slot, prior-year returns, e-file signature forms (8879), internal workpapers, and non-tax files. Keep `Ignore_Admin` entries ultra-compact: set `mined_nuggets` to `[]`, `detected_summary` to 3–5 words (e.g., "Duplicate W-2", "Prior-year 2024 return", "Internal email"), and `suggested_filename` to the existing basename.
 8. STANDARDIZED FILENAME SUGGESTIONS:
-   - Provide a clean, descriptive `suggested_filename` (e.g., `2025_W2_AreevaSolutions.pdf`, `2025_1099DIV_Schwab_6733.pdf`) preserving the file's original extension.
+   - Provide a clean, descriptive `suggested_filename` (e.g., `2026_W2_AreevaSolutions.pdf`, `2026_1099DIV_Schwab_6733.pdf`) preserving the file's original extension.
 """
 
 
@@ -2130,7 +2222,7 @@ def _promote_standalone_matches(
 ) -> List[dict]:
     """
     If a matched reference points to a virtual email attachment (`...msg -> target.pdf`)
-    and a standalone file with the same basename (`2025/BU Detail/target.pdf`) exists in
+    and a standalone file with the same basename (`2026/BU Detail/target.pdf`) exists in
     the client's folder, promote the standalone file so `#page=N` deep-links work directly.
     """
     standalone_by_basename: Dict[str, dict] = {}
@@ -2193,11 +2285,12 @@ def validate_and_normalize_reconciliation(
     """
     Normalizes LLM output into canonical storage format:
       - Resolves `file_index` references into `{rel_path, page, sp_unique_id}` objects
-      - Supports multi-file `matched_files` arrays per slot
+      - Supports multi-file `matched_files` arrays per slot and page-level extra entries
+        for multi-form "shoebox" PDFs
       - Preserves `mined_nuggets`, `blocker_severity`, and `preparer_bucket`
       - Guarantees 100% file accounting across `checklist_results` and `extra_or_unmatched_uploads`
       - Auto-promotes unmatched core tax forms (`W-2`, `1099-*`, `K-1`, `1098`, etc.) into
-        `Matched` checklist slots (`origin='auto_promoted'`)
+        `Matched` checklist slots (`origin='auto_promoted'`) with accurate `blocker_severity`
     """
     raw_slots = recon_dict.get("checklist_results") or []
     by_index: Dict[int, dict] = {}
@@ -2213,7 +2306,8 @@ def validate_and_normalize_reconciliation(
         if (u.get("file_path") or "").strip()
     }
     normalized_slots = []
-    assigned_paths = set()
+    assigned_whole_paths: Set[str] = set()
+    assigned_page_keys: Set[Tuple[str, Optional[int]]] = set()
     used_single_form_page_keys = set()
 
     for item in checklist_items:
@@ -2335,7 +2429,9 @@ def validate_and_normalize_reconciliation(
                 slot["notes"] = _clean_preparer_note(slot.get("notes"))
 
             for m in matched_refs:
-                assigned_paths.add(m["rel_path"])
+                assigned_page_keys.add((m["rel_path"], m.get("page")))
+                if m.get("page") is None:
+                    assigned_whole_paths.add(m["rel_path"])
         else:
             if slot.get("status") in ("Matched", "Partial"):
                 slot["status"] = "Missing"
@@ -2354,17 +2450,19 @@ def validate_and_normalize_reconciliation(
         slot["superseded_files"] = clean_sups
 
         for sup_obj in clean_sups:
-            assigned_paths.add(sup_obj["rel_path"])
+            assigned_whole_paths.add(sup_obj["rel_path"])
+            assigned_page_keys.add((sup_obj["rel_path"], None))
 
         slot.pop("matched_file_index", None)
         slot.pop("matched_page", None)
         slot.pop("superseded_file_indices", None)
         normalized_slots.append(slot)
 
-    # Extra / unmatched uploads
+    # Extra / unmatched uploads (supports page-level entries for multi-form shoebox PDFs)
     raw_extras = recon_dict.get("extra_or_unmatched_uploads") or []
     deduped_extras = []
-    seen_extra_paths = set()
+    seen_extra_keys: Set[Tuple[str, Optional[int]]] = set()
+    covered_extra_paths: Set[str] = set()
 
     for ex in raw_extras:
         f_idx = ex.get("file_index")
@@ -2372,7 +2470,17 @@ def validate_and_normalize_reconciliation(
             continue
         source_u = uploads_by_idx[f_idx]
         fp = (source_u.get("file_path") or "").strip()
-        if not fp or fp in assigned_paths or fp in seen_extra_paths:
+        if not fp or fp in assigned_whole_paths:
+            continue
+
+        raw_page = ex.get("page")
+        ex_page = raw_page if isinstance(raw_page, int) and raw_page > 0 else None
+        # Only allow page-level extra entry when another page of the same PDF was matched to a slot
+        file_has_page_match = any(p == fp and pg is not None for (p, pg) in assigned_page_keys)
+        if not file_has_page_match:
+            ex_page = None
+
+        if (fp, ex_page) in assigned_page_keys or (fp, ex_page) in seen_extra_keys:
             continue
 
         det_flag = _status_to_deterministic_flag(source_u.get("status", ""))
@@ -2391,6 +2499,7 @@ def validate_and_normalize_reconciliation(
         deduped_extras.append(
             {
                 "file_path": fp,
+                "page": ex_page,
                 "sp_unique_id": source_u.get("sp_unique_id"),
                 "preparer_bucket": bucket,
                 "detected_summary": (ex.get("detected_summary") or "").strip() or f"Uploaded file ({fp})",
@@ -2399,17 +2508,19 @@ def validate_and_normalize_reconciliation(
                 "flag": effective_flag,
             }
         )
-        seen_extra_paths.add(fp)
+        seen_extra_keys.add((fp, ex_page))
+        covered_extra_paths.add(fp)
 
     # Guarantee 100% file accounting
+    all_assigned_paths = assigned_whole_paths | {p for (p, _) in assigned_page_keys}
     assigned_standalone_basenames = {
-        Path(p).name.lower() for p in assigned_paths if " -> " not in p
+        Path(p).name.lower() for p in all_assigned_paths if " -> " not in p
     }
     for u in sanitized_uploads:
         u_fp = (u.get("file_path") or "").strip()
-        if not u_fp or u_fp in assigned_paths or u_fp in seen_extra_paths:
+        if not u_fp or u_fp in all_assigned_paths or u_fp in covered_extra_paths:
             continue
-        seen_extra_paths.add(u_fp)
+        covered_extra_paths.add(u_fp)
         is_demoted_msg_dup = (
             " -> " in u_fp
             and Path(u_fp.rsplit(" -> ", 1)[-1].strip()).name.lower()
@@ -2420,6 +2531,7 @@ def validate_and_normalize_reconciliation(
             deduped_extras.append(
                 {
                     "file_path": u_fp,
+                    "page": None,
                     "sp_unique_id": u.get("sp_unique_id"),
                     "preparer_bucket": "Ignore_Admin",
                     "detected_summary": f"Duplicate copy ({att_name})",
@@ -2442,6 +2554,7 @@ def validate_and_normalize_reconciliation(
         deduped_extras.append(
             {
                 "file_path": u_fp,
+                "page": None,
                 "sp_unique_id": u.get("sp_unique_id"),
                 "preparer_bucket": _default_bucket_for_flag(auto_flag),
                 "detected_summary": summary,
@@ -2457,17 +2570,18 @@ def validate_and_normalize_reconciliation(
         detected_form = _detect_core_tax_form_type(ex)
         if detected_form is not None:
             summary_label = (ex.get("detected_summary") or Path(ex["file_path"]).name).strip()
+            severity = "Hard_Blocker" if detected_form in HARD_BLOCKER_DOC_TYPES else "Soft_Deduction"
             normalized_slots.append(
                 {
                     "slot_index": len(normalized_slots),
                     "expected_doc_type": detected_form,
                     "checklist_text": f"{summary_label} (Auto-Detected Upload)",
                     "status": "Matched",
-                    "blocker_severity": "Soft_Deduction",
+                    "blocker_severity": severity,
                     "matched_files": [
                         {
                             "rel_path": ex["file_path"],
-                            "page": None,
+                            "page": ex.get("page"),
                             "sp_unique_id": ex.get("sp_unique_id"),
                         }
                     ],
@@ -2704,6 +2818,7 @@ UPLOADED ARTIFACTS (NO PII):
         validated_dict["extra_or_unmatched_uploads"].append(
             {
                 "file_path": fp,
+                "page": None,
                 "sp_unique_id": u.get("sp_unique_id"),
                 "preparer_bucket": "Ignore_Admin",
                 "detected_summary": reason,

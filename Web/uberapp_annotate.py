@@ -8,11 +8,11 @@ Handles:
      and/or `assigned_preparer` (note: transitioning to `Filed_Archived` must go through
      `uberapp_archive.py` so the historical SharePoint HTML snapshot is generated).
   2. `item_update`: upserting `is_verified`, `manual_status`, and `preparer_note` in
-     `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>` (including
-     `manual_status='Matched'` / `null` to promote or demote extra uploads, or status
-     overrides on `auto_promoted` slots), recomputing materialized `client_reconciliations`
-     summary counts, and auto-promoting `Intake` -> `Ready_For_Prep` if an override or
-     promotion clears blockers.
+     `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>[#p<page>]`
+     (including `manual_status='Matched'` / `null` to promote or demote extra uploads, or
+     status overrides on `auto_promoted` slots), recomputing materialized
+     `client_reconciliations` summary counts, and auto-promoting `Intake` -> `Ready_For_Prep`
+     if an override or promotion clears blockers.
 
 Requires non-empty `actor` initials/name for audit attribution and blocks edits with
 409 Conflict if `lifecycle_stage == 'Filed_Archived'`.
