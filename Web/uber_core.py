@@ -139,6 +139,72 @@ def format_slot_checklist_label(slot: Dict[str, Any], fallback: str = "") -> str
     return ctext or doc_type or fallback
 
 
+def _normalize_nuggets(raw_nuggets: Any) -> List[Any]:
+    return raw_nuggets if isinstance(raw_nuggets, list) else []
+
+
+def build_item_context_map(
+    source: Optional[Dict[str, Any]],
+    include_path_fallbacks: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Canonical builder mapping `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]')
+    to `{"checklist_label": ..., "mined_nuggets": ...}` from either a parsed
+    `reconciliation_json` dict or a merged client payload.
+
+    When `include_path_fallbacks` is True, also registers non-clobbering
+    `extra:<rel_path>` fallback keys and promoted-upload keys for archive/binder use.
+    """
+    ctx_map: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(source, dict):
+        return ctx_map
+
+    raw_slots = source.get("checklist_slots")
+    if raw_slots is None:
+        raw_slots = source.get("checklist_results") or []
+
+    for slot in raw_slots:
+        if not isinstance(slot, dict) or "slot_index" not in slot:
+            continue
+        try:
+            idx = int(slot["slot_index"])
+        except (TypeError, ValueError):
+            continue
+
+        entry = {
+            "checklist_label": format_slot_checklist_label(slot, fallback=f"Slot {idx + 1}"),
+            "mined_nuggets": _normalize_nuggets(slot.get("mined_nuggets")),
+        }
+        ctx_map[f"slot:{idx}"] = entry
+
+        if include_path_fallbacks:
+            origin, promoted_path, promoted_page = resolve_slot_promotion_info(slot)
+            if origin.lower() == "auto_promoted" and promoted_path:
+                ctx_map[build_extra_item_key(promoted_path, promoted_page)] = entry
+                ctx_map.setdefault(f"extra:{promoted_path}", entry)
+
+    raw_extras = source.get("extra_uploads")
+    if raw_extras is None:
+        raw_extras = source.get("extra_or_unmatched_uploads") or []
+
+    for ex in raw_extras:
+        if not isinstance(ex, dict):
+            continue
+        fp = str(ex.get("file_path") or "").strip()
+        if not fp:
+            continue
+        pg = normalize_extra_page(ex.get("page"))
+        entry = {
+            "checklist_label": str(ex.get("detected_summary") or fp).strip(),
+            "mined_nuggets": _normalize_nuggets(ex.get("mined_nuggets")),
+        }
+        ctx_map[build_extra_item_key(fp, pg)] = entry
+        if include_path_fallbacks:
+            ctx_map.setdefault(f"extra:{fp}", entry)
+
+    return ctx_map
+
+
 def build_item_context_map_from_recon(
     recon: Optional[Dict[str, Any]],
 ) -> Dict[str, Dict[str, Any]]:
@@ -146,48 +212,7 @@ def build_item_context_map_from_recon(
     Maps `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]') to
     `{"checklist_label": ..., "mined_nuggets": ...}` from a parsed `reconciliation_json` dict.
     """
-    ctx_map: Dict[str, Dict[str, Any]] = {}
-    if not isinstance(recon, dict):
-        return ctx_map
-
-    for slot in recon.get("checklist_results") or []:
-        if not isinstance(slot, dict) or "slot_index" not in slot:
-            continue
-        try:
-            idx = int(slot["slot_index"])
-        except (TypeError, ValueError):
-            continue
-        label = format_slot_checklist_label(slot, fallback=f"Slot {idx + 1}")
-        nuggets = (
-            slot.get("mined_nuggets")
-            if isinstance(slot.get("mined_nuggets"), list)
-            else []
-        )
-        ctx_map[f"slot:{idx}"] = {
-            "checklist_label": label,
-            "mined_nuggets": nuggets,
-        }
-
-    for ex in recon.get("extra_or_unmatched_uploads") or []:
-        if not isinstance(ex, dict):
-            continue
-        fp = str(ex.get("file_path") or "").strip()
-        if not fp:
-            continue
-        pg = normalize_extra_page(ex.get("page"))
-        key = build_extra_item_key(fp, pg)
-        label = str(ex.get("detected_summary") or fp).strip()
-        nuggets = (
-            ex.get("mined_nuggets")
-            if isinstance(ex.get("mined_nuggets"), list)
-            else []
-        )
-        ctx_map[key] = {
-            "checklist_label": label,
-            "mined_nuggets": nuggets,
-        }
-
-    return ctx_map
+    return build_item_context_map(recon, include_path_fallbacks=False)
 
 
 # =============================================================================

@@ -27,14 +27,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from uber_core import (
     build_durable_sp_url,
-    build_extra_item_key,
+    build_item_context_map,
     connect_db,
-    format_slot_checklist_label,
     get_default_tax_year,
     get_doc_root,
-    normalize_extra_page,
     read_cgi_json_body,
-    resolve_slot_promotion_info,
     sanitize_actor,
     send_error,
     send_json,
@@ -77,34 +74,6 @@ def _render_file_links_html(files: List[dict], is_superseded: bool = False) -> s
         else:
             parts.append(f'<span class="{cls}">{_esc(label)}</span>')
     return "<br>".join(parts)
-
-
-def _build_slot_context_map(payload: dict) -> Dict[str, Dict[str, Any]]:
-    ctx_map: Dict[str, Dict[str, Any]] = {}
-    for s in payload.get("checklist_slots") or []:
-        idx = int(s["slot_index"])
-        label = format_slot_checklist_label(s)
-        entry = {
-            "checklist_label": label,
-            "mined_nuggets": s.get("mined_nuggets") or [],
-        }
-        ctx_map[f"slot:{idx}"] = entry
-        _, promoted_fp, promoted_pg = resolve_slot_promotion_info(s)
-        if promoted_fp:
-            ctx_map[build_extra_item_key(promoted_fp, promoted_pg)] = entry
-            ctx_map[f"extra:{promoted_fp}"] = entry
-
-    for ex in payload.get("extra_uploads") or []:
-        fp = str(ex.get("file_path") or "")
-        pg = normalize_extra_page(ex.get("page"))
-        entry = {
-            "checklist_label": str(ex.get("detected_summary") or fp).strip(),
-            "mined_nuggets": ex.get("mined_nuggets") or [],
-        }
-        ctx_map[build_extra_item_key(fp, pg)] = entry
-        ctx_map[f"extra:{fp}"] = entry
-
-    return ctx_map
 
 
 def render_archival_workpaper_html(
@@ -196,7 +165,6 @@ def render_archival_workpaper_html(
         ann = ex.get("annotation") or {}
         url = ex.get("sp_url")
         fp = ex.get("file_path") or ""
-        pg = ex.get("page")
         link_html = (
             f'<a class="doc-link" href="{_esc(url)}" target="_blank" rel="noopener">{_esc(fp)}</a>'
             if url
@@ -501,7 +469,7 @@ def main() -> None:
                 sp_folder=sp_folder,
                 archived_by=actor,
                 archived_at=now_iso,
-                slot_context_by_key=_build_slot_context_map(merged),
+                slot_context_by_key=build_item_context_map(merged, include_path_fallbacks=True),
                 strict=False,
             )
         except Exception as e:
