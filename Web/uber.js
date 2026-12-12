@@ -846,12 +846,6 @@
               ex.sp_url
             )}" target="_blank" rel="noopener">${escapeHtml(fileLabel)}</a>`
           : escapeHtml(fileLabel);
-        const buBtn = renderBuActionButton(
-          itemKey,
-          ex.file_path,
-          ex.bu_recipe,
-          isArchived
-        );
 
         const flagHtml = ex.flag
           ? `<div style="margin-top:4px;"><span class="badge badge-blocked">${escapeHtml(
@@ -911,7 +905,7 @@
               <span class="doc-type-tag">${escapeHtml(formatBucketLabel(ex.preparer_bucket))}</span>
               ${flagHtml}
             </td>
-            <td>${fileLink}${buBtn}</td>
+            <td>${fileLink}</td>
             <td>
               <div>${escapeHtml(ex.detected_summary)}</div>
               ${renderNuggetsHtml(ex.mined_nuggets)}
