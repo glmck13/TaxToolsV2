@@ -6,7 +6,7 @@ the background mining daemon (uber_miner.py), and Apache CGI endpoints (uberapp_
 
 Provides:
   - Thread/process-safe SQLite connection manager (WAL mode + busy_timeout + FK enforcement)
-  - Clean-slate DDL initializer rooted on `engaged_clients`
+  - Clean-slate DDL initializer rooted on `engaged_clients` (including `bu_recipes`)
   - Fail-fast QBO -> SharePoint folder mapping loader
   - Microsoft Graph batch resolver for immutable SharePoint listItemUniqueId URLs
   - Deterministic Readiness Tier calculator (Ready, Prep_Startable, Blocked)
@@ -63,6 +63,8 @@ VALID_CHECKLIST_SOURCES = {
 
 PROMOTED_EXTRA_STATUS = "Matched"
 
+ITEM_KEY_PATTERN = re.compile(r"^(?:slot:\d+|extra:.+)$")
+
 # Form types considered Hard Blockers if Missing/Partial/Wrong_Tax_Year/Encrypted_Unreadable
 HARD_BLOCKER_DOC_TYPES = {
     "w2",
@@ -85,6 +87,11 @@ HARD_BLOCKER_DOC_TYPES = {
     "schedulec",
     "schedulee",
 }
+
+
+def is_valid_item_key(item_key: Optional[str]) -> bool:
+    """Validates canonical item keys ('slot:<index>' or 'extra:<rel_path>[#p<page>]')."""
+    return bool(item_key and ITEM_KEY_PATTERN.match(item_key.strip()))
 
 
 def build_extra_item_key(file_path: str, page: Optional[int] = None) -> str:
@@ -584,6 +591,8 @@ CREATE TABLE IF NOT EXISTS client_workflow (
     last_error TEXT,
     archived_rel_path TEXT,
     archived_sp_unique_id TEXT,
+    bu_archived_rel_path TEXT,
+    bu_archived_sp_unique_id TEXT,
     archived_at TEXT,
     archived_by TEXT,
     updated_at TEXT NOT NULL,
@@ -611,6 +620,29 @@ CREATE TABLE IF NOT EXISTS preparer_annotations (
     PRIMARY KEY (qbo_id, tax_year, item_key),
     FOREIGN KEY (qbo_id, tax_year) REFERENCES engaged_clients(qbo_id, tax_year) ON DELETE CASCADE
 );
+
+-- 5. CGI-owned: Declarative Backup Detail (BU) PDF slicing & annotation recipes
+--    Keyed by (qbo_id, tax_year, item_key, rel_path) so multi-file checklist slots
+--    and multi-slot consolidated 1099 PDFs each maintain independent extraction recipes.
+CREATE TABLE IF NOT EXISTS bu_recipes (
+    qbo_id TEXT NOT NULL,
+    tax_year TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL DEFAULT '',
+    source_sp_unique_id TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_included INTEGER NOT NULL DEFAULT 1 CHECK (is_included IN (0, 1)),
+    bookmark_title TEXT NOT NULL DEFAULT '',
+    recipe_json TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (qbo_id, tax_year, item_key, rel_path),
+    FOREIGN KEY (qbo_id, tax_year) REFERENCES engaged_clients(qbo_id, tax_year) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_bu_recipes_client
+ON bu_recipes (qbo_id, tax_year, is_included, sort_order);
 """
 
 

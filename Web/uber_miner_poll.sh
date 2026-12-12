@@ -2,14 +2,12 @@
 
 [ "$REDIRECT" = "true" ] && exit
 
-. ~www-data/cgi/m365.cgi
-
 export M365_GRAPH_TOKEN="$(m365 util accesstoken get --resource https://graph.microsoft.com --output text 2>/dev/null)"
 
 export DOCUMENT_ROOT=""
-export MINER_SCRIPT="$DOCUMENT_ROOT/cgi/uber_miner.py"
-export SP_MOUNT_ROOT="/var/www/SharePoint/Company"
-export DEFAULT_TAX_YEAR="2026"
+export MINER_SCRIPT="$DOCUMENT_ROOT/uber_miner.py"
+export SP_MOUNT_ROOT="$HOME/SharePoint/Company"
+export DEFAULT_TAX_YEAR=""
 
 export SP_SITE_DOMAIN="tarrantadvisors.sharepoint.com"
 export SP_SITE_NAME="/sites/Company"

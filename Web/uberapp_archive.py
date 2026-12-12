@@ -5,14 +5,16 @@ Method:   POST
 
 Actions:
   1. Builds the complete merged client payload via `build_merged_client_payload()`.
-  2. Renders a self-contained static HTML workpaper binder (`_TA_Workpaper_Summary_<YYYY>.html`)
+  2. If the client has >= 1 included BU recipe (`bu_recipes`), compiles the bookmarked
+     `_TA_BU_Detail_<YYYY>.pdf` binder via `compile_master_binder()` and uploads it
+     to SharePoint via Microsoft Graph API.
+  3. Renders a self-contained static HTML workpaper binder (`_TA_Workpaper_Summary_<YYYY>.html`)
      embedding `$DOCUMENT_ROOT/css/uber.css` inline, all checklist slots,
      matched SharePoint deep links, mined nuggets, categorized extra uploads,
-     and preparer verification checkmarks/notes/timestamps.
-  3. Uploads the HTML artifact directly to SharePoint via Microsoft Graph API
-     (`SP_DRIVE_ID` + `M365_GRAPH_TOKEN`), bypassing WebDAV/rclone script filtering
-     and capturing the file's immutable `listItemUniqueId`.
-  4. Locks `client_workflow.lifecycle_stage = 'Filed_Archived'` and clears pending queue flags.
+     preparer verification checkmarks/notes/timestamps, and a link to the BU Detail PDF.
+  4. Uploads the HTML artifact directly to SharePoint via Microsoft Graph API
+     (`SP_DRIVE_ID` + `M365_GRAPH_TOKEN`), capturing immutable `listItemUniqueId`s.
+  5. Locks `client_workflow.lifecycle_stage = 'Filed_Archived'` and clears pending queue flags.
 """
 
 import html
@@ -21,10 +23,11 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from uber_core import (
     build_durable_sp_url,
+    build_extra_item_key,
     connect_db,
     get_default_tax_year,
     get_doc_root,
@@ -34,7 +37,10 @@ from uber_core import (
     send_json,
     utc_now_iso,
 )
+from uber_recipe_engine import compile_master_binder
 from uberapp_client import build_merged_client_payload
+
+GRAPH_SIMPLE_UPLOAD_MAX_BYTES = 3_800_000
 
 
 def _esc(val: object) -> str:
@@ -70,7 +76,45 @@ def _render_file_links_html(files: List[dict], is_superseded: bool = False) -> s
     return "<br>".join(parts)
 
 
-def render_archival_workpaper_html(payload: dict, archived_by: str, archived_at: str) -> str:
+def _build_slot_context_map(payload: dict) -> Dict[str, Dict[str, Any]]:
+    ctx_map: Dict[str, Dict[str, Any]] = {}
+    for s in payload.get("checklist_slots") or []:
+        idx = int(s["slot_index"])
+        doc_type = str(s.get("expected_doc_type") or "").strip().upper()
+        ctext = str(s.get("checklist_text") or "").strip()
+        label = f"{doc_type}: {ctext}" if doc_type and ctext else (ctext or doc_type)
+        entry = {
+            "checklist_label": label,
+            "mined_nuggets": s.get("mined_nuggets") or [],
+        }
+        ctx_map[f"slot:{idx}"] = entry
+        promoted_fp = s.get("promoted_from_path")
+        if promoted_fp:
+            matched_raw = s.get("matched_files") or []
+            pg = matched_raw[0].get("page") if matched_raw else None
+            ctx_map[build_extra_item_key(promoted_fp, pg)] = entry
+            ctx_map[f"extra:{promoted_fp}"] = entry
+
+    for ex in payload.get("extra_uploads") or []:
+        fp = str(ex.get("file_path") or "")
+        pg = ex.get("page") if isinstance(ex.get("page"), int) else None
+        entry = {
+            "checklist_label": str(ex.get("detected_summary") or fp).strip(),
+            "mined_nuggets": ex.get("mined_nuggets") or [],
+        }
+        ctx_map[build_extra_item_key(fp, pg)] = entry
+        ctx_map[f"extra:{fp}"] = entry
+
+    return ctx_map
+
+
+def render_archival_workpaper_html(
+    payload: dict,
+    archived_by: str,
+    archived_at: str,
+    bu_rel_path: Optional[str] = None,
+    bu_sp_url: Optional[str] = None,
+) -> str:
     inline_css = ""
     try:
         css_path = get_doc_root() / "css" / "uber.css"
@@ -92,6 +136,15 @@ def render_archival_workpaper_html(payload: dict, archived_by: str, archived_at:
     wf = payload.get("workflow") or {}
     slots = payload.get("checklist_slots") or []
     extras = payload.get("extra_uploads") or []
+
+    bu_banner_line = ""
+    if bu_rel_path:
+        bu_link = (
+            f'<a class="doc-link" href="{_esc(bu_sp_url)}" target="_blank" rel="noopener">{_esc(bu_rel_path)}</a>'
+            if bu_sp_url
+            else _esc(bu_rel_path)
+        )
+        bu_banner_line = f"<br><strong>Backup Detail Binder (PDF):</strong> {bu_link}"
 
     slot_rows = []
     for s in slots:
@@ -145,7 +198,6 @@ def render_archival_workpaper_html(payload: dict, archived_by: str, archived_at:
         url = ex.get("sp_url")
         fp = ex.get("file_path") or ""
         pg = ex.get("page")
-        file_label = f"{fp} (p. {pg})" if pg else fp
         link_html = (
             f'<a class="doc-link" href="{_esc(url)}" target="_blank" rel="noopener">{_esc(fp)}</a>'
             if url
@@ -204,7 +256,7 @@ body {{ background: #ffffff; padding: 24px; }}
     <strong>Client:</strong> {_esc(client_name)} (QBO #{_esc(qbo_id)}) &nbsp;|&nbsp;
     <strong>SharePoint Folder:</strong> {_esc(sp_folder)}<br>
     <strong>Assigned Preparer:</strong> {_esc(wf.get("assigned_preparer") or "Unassigned")} &nbsp;|&nbsp;
-    <strong>Frozen &amp; Archived By:</strong> {_esc(archived_by)} at {_esc(archived_at)} UTC
+    <strong>Frozen &amp; Archived By:</strong> {_esc(archived_by)} at {_esc(archived_at)} UTC{bu_banner_line}
   </div>
 
   <div class="card" style="margin-bottom:20px;">
@@ -282,27 +334,85 @@ def _graph_put_file(
 ) -> dict:
     clean_path = graph_rel_path.strip("/")
     encoded_path = urllib.parse.quote(clean_path, safe="/")
-    url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{encoded_path}:/content"
 
-    req = urllib.request.Request(
-        url,
-        data=content_bytes,
+    if len(content_bytes) <= GRAPH_SIMPLE_UPLOAD_MAX_BYTES:
+        url = f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{encoded_path}:/content"
+        req = urllib.request.Request(
+            url,
+            data=content_bytes,
+            headers={
+                "Authorization": f"Bearer {graph_token}",
+                "Content-Type": content_type,
+                "Accept": "application/json",
+            },
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    # Resumable upload session for large PDF binders (> 3.8 MB)
+    session_url = (
+        f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{encoded_path}:/createUploadSession"
+    )
+    session_body = json.dumps(
+        {"item": {"@microsoft.graph.conflictBehavior": "replace"}}
+    ).encode("utf-8")
+    sreq = urllib.request.Request(
+        session_url,
+        data=session_body,
         headers={
             "Authorization": f"Bearer {graph_token}",
-            "Content-Type": content_type,
+            "Content-Type": "application/json",
             "Accept": "application/json",
         },
-        method="PUT",
+        method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    with urllib.request.urlopen(sreq, timeout=30) as sresp:
+        session_data = json.loads(sresp.read().decode("utf-8"))
+    upload_url = session_data["uploadUrl"]
+
+    total_len = len(content_bytes)
+    chunk_size = 3_276_800  # Multiple of 320 KiB as required by Microsoft Graph
+    item_meta: dict = {}
+    for start in range(0, total_len, chunk_size):
+        end = min(start + chunk_size, total_len)
+        chunk = content_bytes[start:end]
+        creq = urllib.request.Request(
+            upload_url,
+            data=chunk,
+            headers={
+                "Content-Length": str(len(chunk)),
+                "Content-Range": f"bytes {start}-{end - 1}/{total_len}",
+                "Accept": "application/json",
+            },
+            method="PUT",
+        )
+        with urllib.request.urlopen(creq, timeout=60) as cresp:
+            if cresp.status in (200, 201):
+                item_meta = json.loads(cresp.read().decode("utf-8"))
+
+    if item_meta.get("id") and "sharepointIds" not in item_meta:
+        meta_url = (
+            f"https://graph.microsoft.com/v1.0/drives/{drive_id}/items/{item_meta['id']}"
+            f"?$select=id,sharepointIds"
+        )
+        mreq = urllib.request.Request(
+            meta_url,
+            headers={"Authorization": f"Bearer {graph_token}", "Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(mreq, timeout=20) as mresp:
+            item_meta = json.loads(mresp.read().decode("utf-8"))
+
+    return item_meta
 
 
 def upload_archive_via_graph(
     sp_folder: str,
     tax_year: str,
     artifact_filename: str,
-    html_bytes: bytes,
+    content_bytes: bytes,
+    content_type: str = "text/html; charset=utf-8",
 ) -> Tuple[str, Optional[str]]:
     drive_id = (os.environ.get("SP_DRIVE_ID") or "").strip()
     graph_token = (os.environ.get("M365_GRAPH_TOKEN") or "").strip()
@@ -321,7 +431,11 @@ def upload_archive_via_graph(
 
     try:
         item_meta = _graph_put_file(
-            drive_id, graph_token, f"{clean_folder}/{rel_sp_path}", html_bytes
+            drive_id,
+            graph_token,
+            f"{clean_folder}/{rel_sp_path}",
+            content_bytes,
+            content_type=content_type,
         )
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
@@ -373,9 +487,56 @@ def main() -> None:
         return
 
     now_iso = utc_now_iso()
-    artifact_filename = f"_TA_Workpaper_Summary_{tax_year}.html"
 
-    html_content = render_archival_workpaper_html(merged, archived_by=actor, archived_at=now_iso)
+    # 1. Compile & upload Backup Detail (BU) PDF binder if >= 1 included recipe exists
+    bu_pdf_bytes: Optional[bytes] = None
+    bu_meta: Dict[str, Any] = {"recipe_count": 0, "total_pages": 0, "warnings": []}
+    conn_read = connect_db()
+    try:
+        bu_pdf_bytes, bu_meta = compile_master_binder(
+            conn=conn_read,
+            qbo_id=qbo_id,
+            tax_year=tax_year,
+            client_name=merged["client_name"],
+            sp_folder=sp_folder,
+            archived_by=actor,
+            archived_at=now_iso,
+            slot_context_by_key=_build_slot_context_map(merged),
+            strict=False,
+        )
+    except Exception as e:
+        send_error(f"Backup Detail binder compilation failed: {e}", status_code=500)
+        return
+    finally:
+        conn_read.close()
+
+    bu_rel_sp_path: Optional[str] = None
+    bu_archived_unique_id: Optional[str] = None
+    bu_archived_sp_url: Optional[str] = None
+    if bu_pdf_bytes is not None:
+        bu_filename = f"_TA_BU_Detail_{tax_year}.pdf"
+        try:
+            bu_rel_sp_path, bu_archived_unique_id = upload_archive_via_graph(
+                sp_folder=sp_folder,
+                tax_year=tax_year,
+                artifact_filename=bu_filename,
+                content_bytes=bu_pdf_bytes,
+                content_type="application/pdf",
+            )
+            bu_archived_sp_url = build_durable_sp_url(bu_archived_unique_id)
+        except Exception as e:
+            send_error(f"SharePoint Graph upload failed for BU Detail PDF: {e}", status_code=500)
+            return
+
+    # 2. Render & upload static HTML Workpaper Summary (linking to BU Detail PDF if created)
+    artifact_filename = f"_TA_Workpaper_Summary_{tax_year}.html"
+    html_content = render_archival_workpaper_html(
+        merged,
+        archived_by=actor,
+        archived_at=now_iso,
+        bu_rel_path=bu_rel_sp_path,
+        bu_sp_url=bu_archived_sp_url,
+    )
     html_bytes = html_content.encode("utf-8")
 
     try:
@@ -383,7 +544,8 @@ def main() -> None:
             sp_folder=sp_folder,
             tax_year=tax_year,
             artifact_filename=artifact_filename,
-            html_bytes=html_bytes,
+            content_bytes=html_bytes,
+            content_type="text/html; charset=utf-8",
         )
     except Exception as e:
         send_error(f"SharePoint Graph upload failed: {e}", status_code=500)
@@ -402,6 +564,8 @@ def main() -> None:
                     pa_event_pending = 0,
                     archived_rel_path = ?,
                     archived_sp_unique_id = ?,
+                    bu_archived_rel_path = ?,
+                    bu_archived_sp_unique_id = ?,
                     archived_at = ?,
                     archived_by = ?,
                     updated_at = ?
@@ -410,6 +574,8 @@ def main() -> None:
                 (
                     rel_sp_path,
                     archived_unique_id,
+                    bu_rel_sp_path,
+                    bu_archived_unique_id,
                     now_iso,
                     actor,
                     now_iso,
@@ -430,6 +596,12 @@ def main() -> None:
             "archived_rel_path": rel_sp_path,
             "archived_sp_unique_id": archived_unique_id,
             "archived_sp_url": archived_sp_url,
+            "bu_archived_rel_path": bu_rel_sp_path,
+            "bu_archived_sp_unique_id": bu_archived_unique_id,
+            "bu_archived_sp_url": bu_archived_sp_url,
+            "bu_recipe_count": bu_meta.get("recipe_count", 0),
+            "bu_total_pages": bu_meta.get("total_pages", 0),
+            "bu_warnings": bu_meta.get("warnings") or [],
             "archived_by": actor,
             "archived_at": now_iso,
         },

@@ -3,28 +3,30 @@
 uber_db.py - CLI inspect, diagnostic, & patch utility for uber_state.db.
 
 Inspection Subcommands:
-  summary                             High-level table counts, readiness breakdown, and workflow queue
-  schema [table]                      Print live SQLite DDL (tables & indexes) from sqlite_master
-  check                               Run PRAGMA integrity_check and foreign_key_check
-  list                                List all engaged clients for the target tax year
-  show <qbo_id> [--json]              Inspect full state (engaged, workflow, reconciliation, files, annotations)
-  recon <qbo_id> [--hide-ignored]     Pretty-print checklist & extra uploads reconciliation summary
-  files <qbo_id> [--json]             Inspect cached file_extractions for a client
-  annotations <qbo_id>                Inspect preparer_annotations for a client
+  summary                                     High-level table counts, readiness breakdown, and workflow queue
+  schema [table]                              Print live SQLite DDL (tables & indexes) from sqlite_master
+  check                                       Run PRAGMA integrity_check and foreign_key_check
+  list                                        List all engaged clients for the target tax year
+  show <qbo_id> [--json]                      Inspect full state (engaged, workflow, recon, files, annotations, recipes)
+  recon <qbo_id> [--hide-ignored]             Pretty-print checklist & extra uploads reconciliation summary
+  files <qbo_id> [--json]                     Inspect cached file_extractions for a client
+  annotations <qbo_id>                        Inspect preparer_annotations for a client
+  recipes <qbo_id> [--json]                   Inspect declarative bu_recipes for a client
 
 Patch & Maintenance Subcommands:
-  init [--reset]                      Create uber_state.db and initialize schema (optional --reset wipes existing)
-  add-client <qbo_id> [<qbo_id> ...]  Manually enroll one or more engaged clients (resolves from qbosp.csv)
-  set-stage <qbo_id> <stage>          Update client_workflow.lifecycle_stage (and optional --preparer)
-  queue-refresh <qbo_id> [<qbo_id> ...] Flag client_workflow.refresh_pending = 1 for immediate daemon pickup
-  set-pa-flag <qbo_id> <0|1>          Set or clear client_workflow.pa_event_pending
-  clear-error [<qbo_id> | --all]      Clear client_workflow.last_error without resetting stage/cache
-  set-annotation <qbo_id> <item_key>  Create or update a preparer_annotations row
-  clear-annotation <qbo_id> <key>     Delete a preparer_annotations row (or --all for client)
-  reset-client <qbo_id> [<qbo_id> ...] Purge cached extractions & reconciliation, reset workflow to Intake + refresh
-  delete-client <qbo_id> --yes        Cascade-delete client from engaged_clients and all child tables
-  vacuum                              Checkpoint WAL and run VACUUM on uber_state.db
-  sql "<query>"                       Execute an ad-hoc read/write SQL statement (commits if write)
+  init [--reset]                              Create uber_state.db and initialize schema (optional --reset wipes existing)
+  add-client <qbo_id> [<qbo_id> ...]          Manually enroll one or more engaged clients (resolves from qbosp.csv)
+  set-stage <qbo_id> <stage>                  Update client_workflow.lifecycle_stage (and optional --preparer)
+  queue-refresh <qbo_id> [<qbo_id> ...]         Flag client_workflow.refresh_pending = 1 for immediate daemon pickup
+  set-pa-flag <qbo_id> <0|1>                  Set or clear client_workflow.pa_event_pending
+  clear-error [<qbo_id> | --all]              Clear client_workflow.last_error without resetting stage/cache
+  set-annotation <qbo_id> <item_key>          Create or update a preparer_annotations row
+  clear-annotation <qbo_id> <key>             Delete a preparer_annotations row (or --all for client)
+  clear-recipe <qbo_id> [<key> <rel_path>]    Delete a bu_recipes row (or --all for client)
+  reset-client <qbo_id> [<qbo_id> ...]          Purge cached extractions & reconciliation, reset workflow to Intake + refresh
+  delete-client <qbo_id> --yes                Cascade-delete client from engaged_clients and all child tables
+  vacuum                                      Checkpoint WAL and run VACUUM on uber_state.db
+  sql "<query>"                               Execute an ad-hoc read/write SQL statement (commits if write)
 """
 
 import argparse
@@ -43,6 +45,7 @@ from uber_core import (
     connect_db,
     ensure_workflow_row,
     get_engaged_client,
+    is_valid_item_key,
     load_qbosp_mapping,
     recompute_effective_reconciliation_stats,
     upsert_engaged_client,
@@ -170,6 +173,7 @@ def cmd_summary(conn: sqlite3.Connection, db_path: Path, tax_year: str) -> None:
         ("client_reconciliations", "WHERE tax_year = ?"),
         ("client_workflow", "WHERE tax_year = ?"),
         ("preparer_annotations", "WHERE tax_year = ?"),
+        ("bu_recipes", "WHERE tax_year = ?"),
     ]
     print("Table Row Counts:")
     for tbl, where in tables:
@@ -239,6 +243,8 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str) -> None:
             COALESCE(r.matched_count, 0) AS matched_count,
             COALESCE(r.total_slots, 0) AS total_slots,
             COALESCE(r.extra_uploads_count, 0) AS extra_uploads_count,
+            (SELECT COUNT(*) FROM bu_recipes b
+             WHERE b.qbo_id = e.qbo_id AND b.tax_year = e.tax_year AND b.is_included = 1) AS bu_count,
             COALESCE(w.refresh_pending, 0) AS refresh_pending,
             COALESCE(w.pa_event_pending, 0) AS pa_event_pending,
             w.last_error
@@ -259,7 +265,7 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str) -> None:
 
     header = (
         f"{'QBO':<6} {'SRC':<6} {'STAGE':<15} {'READINESS':<15} "
-        f"{'SLOTS':<8} {'EXTRAS':<6} {'FLAGS':<7} CLIENT NAME"
+        f"{'SLOTS':<8} {'EXTRAS':<6} {'BU':<4} {'FLAGS':<7} CLIENT NAME"
     )
     print(header)
     print("-" * len(header))
@@ -276,7 +282,7 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str) -> None:
         print(
             f"{r['qbo_id']:<6} {r['source_type']:<6} {r['lifecycle_stage']:<15} "
             f"{r['readiness_tier']:<15} {slots_str:<8} {r['extra_uploads_count']:<6} "
-            f"{flag_str:<7} {r['client_name']}"
+            f"{r['bu_count']:<4} {flag_str:<7} {r['client_name']}"
         )
 
 
@@ -308,15 +314,25 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
         """,
         (qbo_id, tax_year),
     ).fetchall()
+    recipes = conn.execute(
+        """
+        SELECT item_key, rel_path, sort_order, is_included, bookmark_title,
+               source_sha256, updated_by, updated_at
+        FROM bu_recipes
+        WHERE qbo_id = ? AND tax_year = ?
+        ORDER BY sort_order ASC, item_key ASC, rel_path ASC;
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
 
     print("=== ENGAGED CLIENT ===")
     for k in engaged.keys():
-        print(f"  {k:<22} {engaged[k]}")
+        print(f"  {k:<24} {engaged[k]}")
 
     print("\n=== WORKFLOW ===")
     if wf:
         for k in wf.keys():
-            print(f"  {k:<22} {wf[k]}")
+            print(f"  {k:<24} {wf[k]}")
     else:
         print("  (no client_workflow row)")
 
@@ -325,7 +341,7 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
         for k in rec.keys():
             if k == "reconciliation_json":
                 continue
-            print(f"  {k:<22} {rec[k]}")
+            print(f"  {k:<24} {rec[k]}")
         if show_json and rec["reconciliation_json"]:
             print("\n  --- reconciliation_json ---")
             print(_pretty_json(rec["reconciliation_json"], indent=2))
@@ -345,6 +361,15 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
         print(
             f"  {a['item_key']} | verified={a['is_verified']} | "
             f"override={a['manual_status']} | note={a['preparer_note']!r} ({a['updated_by']})"
+        )
+
+    print(f"\n=== BU RECIPES ({len(recipes)}) ===")
+    for b in recipes:
+        inc_flag = "INC" if b["is_included"] else "SKIP"
+        sha_short = b["source_sha256"][:10] if b["source_sha256"] else "none"
+        print(
+            f"  [{inc_flag}] #{b['sort_order']} {b['item_key']} -> {b['rel_path']} "
+            f"(title={b['bookmark_title']!r}, sha={sha_short}..., by={b['updated_by']})"
         )
 
 
@@ -463,6 +488,44 @@ def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Non
             f"override={str(a['manual_status']):<20} | note={a['preparer_note']!r} "
             f"[{a['updated_by']} @ {a['updated_at']}]"
         )
+
+
+def cmd_recipes(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bool) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    rows = conn.execute(
+        """
+        SELECT b.item_key, b.rel_path, b.source_sha256, b.source_sp_unique_id,
+               b.sort_order, b.is_included, b.bookmark_title, b.recipe_json,
+               b.updated_by, b.updated_at,
+               f.sha256 AS live_sha256
+        FROM bu_recipes b
+        LEFT JOIN file_extractions f
+          ON b.qbo_id = f.qbo_id AND b.tax_year = f.tax_year AND b.rel_path = f.rel_path
+        WHERE b.qbo_id = ? AND b.tax_year = ?
+        ORDER BY b.sort_order ASC, b.item_key ASC, b.rel_path ASC;
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
+
+    if not rows:
+        print(f"No bu_recipes found for ({qbo_id}, {tax_year}).")
+        return
+
+    print(f"BU recipes for ({qbo_id}, {tax_year}): {len(rows)} row(s)")
+    for r in rows:
+        inc_str = "INCLUDED" if r["is_included"] else "EXCLUDED"
+        if not r["live_sha256"]:
+            freshness = "MISSING_FILE"
+        elif r["source_sha256"] and r["source_sha256"] != r["live_sha256"]:
+            freshness = "STALE_SHA"
+        else:
+            freshness = "CURRENT"
+        print(
+            f"\n  #{r['sort_order']} [{inc_str}] [{freshness}] {r['item_key']} | {r['rel_path']}\n"
+            f"    bookmark={r['bookmark_title']!r} | by={r['updated_by']} @ {r['updated_at']}"
+        )
+        if show_json and r["recipe_json"]:
+            print(_pretty_json(r["recipe_json"], indent=4))
 
 
 # =============================================================================
@@ -672,7 +735,7 @@ def cmd_set_annotation(
     actor: str,
 ) -> None:
     require_engaged(conn, qbo_id, tax_year)
-    if not (item_key.startswith("slot:") or item_key.startswith("extra:")):
+    if not is_valid_item_key(item_key):
         die("item_key must start with 'slot:' (e.g. 'slot:0') or 'extra:' (e.g. 'extra:2026/foo.pdf').")
 
     clean_status: Optional[str] = None
@@ -756,6 +819,38 @@ def cmd_clear_annotation(
             print(f"[OK] Deleted {cur.rowcount} row(s) for ({qbo_id}, {tax_year}, {item_key!r}).")
 
 
+def cmd_clear_recipe(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    item_key: Optional[str],
+    rel_path: Optional[str],
+    clear_all: bool,
+) -> None:
+    require_engaged(conn, qbo_id, tax_year)
+    if not clear_all and (not item_key or not rel_path):
+        die("Specify both <item_key> and <rel_path>, or pass --all.")
+    with conn:
+        if clear_all:
+            cur = conn.execute(
+                "DELETE FROM bu_recipes WHERE qbo_id = ? AND tax_year = ?;",
+                (qbo_id, tax_year),
+            )
+            print(f"[OK] Deleted {cur.rowcount} BU recipe(s) for ({qbo_id}, {tax_year}).")
+        else:
+            cur = conn.execute(
+                """
+                DELETE FROM bu_recipes
+                WHERE qbo_id = ? AND tax_year = ? AND item_key = ? AND rel_path = ?;
+                """,
+                (qbo_id, tax_year, item_key, rel_path),
+            )
+            print(
+                f"[OK] Deleted {cur.rowcount} BU recipe row(s) for "
+                f"({qbo_id}, {tax_year}, {item_key!r}, {rel_path!r})."
+            )
+
+
 def cmd_reset_client(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str) -> None:
     clean_ids: List[str] = []
     seen = set()
@@ -793,6 +888,8 @@ def cmd_reset_client(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str
                     last_error = NULL,
                     archived_rel_path = NULL,
                     archived_sp_unique_id = NULL,
+                    bu_archived_rel_path = NULL,
+                    bu_archived_sp_unique_id = NULL,
                     archived_at = NULL,
                     archived_by = NULL,
                     updated_at = ?
@@ -895,6 +992,10 @@ def main() -> None:
     p_ann = sub.add_parser("annotations", help="Inspect preparer_annotations for a client")
     p_ann.add_argument("qbo_id", help="QBO Customer ID")
 
+    p_rec = sub.add_parser("recipes", help="Inspect declarative bu_recipes for a client")
+    p_rec.add_argument("qbo_id", help="QBO Customer ID")
+    p_rec.add_argument("--json", action="store_true", help="Pretty-print recipe_json")
+
     # Patch & Maintenance
     p_init = sub.add_parser("init", help="Create uber_state.db and initialize schema if missing")
     p_init.add_argument(
@@ -942,6 +1043,12 @@ def main() -> None:
     p_clr_ann.add_argument("qbo_id", help="QBO Customer ID")
     p_clr_ann.add_argument("item_key", nargs="?", help="Target item_key (omit if using --all)")
     p_clr_ann.add_argument("--all", action="store_true", help="Delete all annotations for this client")
+
+    p_clr_rec = sub.add_parser("clear-recipe", help="Delete bu_recipes row(s)")
+    p_clr_rec.add_argument("qbo_id", help="QBO Customer ID")
+    p_clr_rec.add_argument("item_key", nargs="?", help="Target item_key (omit if using --all)")
+    p_clr_rec.add_argument("rel_path", nargs="?", help="Target rel_path (omit if using --all)")
+    p_clr_rec.add_argument("--all", action="store_true", help="Delete all BU recipes for this client")
 
     p_reset = sub.add_parser(
         "reset-client",
@@ -997,6 +1104,8 @@ def main() -> None:
             cmd_files(conn, str(args.qbo_id).strip(), tax_year, args.filter, args.json)
         elif args.cmd == "annotations":
             cmd_annotations(conn, str(args.qbo_id).strip(), tax_year)
+        elif args.cmd == "recipes":
+            cmd_recipes(conn, str(args.qbo_id).strip(), tax_year, args.json)
         elif args.cmd == "add-client":
             cmd_add_client(conn, args.qbo_ids, tax_year, args.name, args.folder)
         elif args.cmd == "set-stage":
@@ -1022,6 +1131,10 @@ def main() -> None:
         elif args.cmd == "clear-annotation":
             key = args.item_key.strip() if args.item_key else None
             cmd_clear_annotation(conn, str(args.qbo_id).strip(), tax_year, key, args.all)
+        elif args.cmd == "clear-recipe":
+            key = args.item_key.strip() if args.item_key else None
+            rp = args.rel_path.strip() if args.rel_path else None
+            cmd_clear_recipe(conn, str(args.qbo_id).strip(), tax_year, key, rp, args.all)
         elif args.cmd == "reset-client":
             cmd_reset_client(conn, args.qbo_ids, tax_year)
         elif args.cmd == "delete-client":

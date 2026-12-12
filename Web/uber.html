@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Tax Workpaper Portal</title>
-  <link rel="stylesheet" href="/css/uber.css?v=1.1">
+  <link rel="stylesheet" href="/css/uber.css?v=1.3">
 </head>
 <body>
   <header class="topbar">
@@ -16,7 +16,7 @@
         Preparer Initials:
         <input id="actorInput" type="text" maxlength="32" placeholder="e.g. JAD" size="10">
       </label>
-      <label for="taxYearSelect">
+      <label for="taxYearSelect" id="taxYearControlWrap">
         Tax Year:
         <select id="taxYearSelect">
           <option value="2025">2025</option>
@@ -26,7 +26,7 @@
     </div>
   </header>
 
-  <main class="container">
+  <main class="container" id="mainContainer">
     <div id="globalAlert" class="banner-error hidden"></div>
 
     <!-- VIEW 1: FIRM-WIDE TRIAGE DASHBOARD -->
@@ -138,6 +138,7 @@
           </label>
           <button id="saveWorkflowBtn" class="btn btn-sm" type="button">Save Assignment</button>
           <button id="requestRefreshBtn" class="btn btn-sm btn-primary" type="button">Request Re-Scan</button>
+          <button id="buBinderCountBadge" class="btn btn-sm badge badge-muted" type="button" disabled title="No included Backup Detail (BU) artifacts to preview">BU Binder: 0</button>
           <button id="archiveReturnBtn" class="btn btn-sm btn-archive" type="button">Mark Filed &amp; Archive</button>
         </div>
       </div>
@@ -203,7 +204,91 @@
     </section>
   </main>
 
+  <!-- VIEW 3: DEDICATED FULL-TAB BACKUP DETAIL (BU) RECIPE EDITOR -->
+  <section id="buView" class="bu-workspace hidden" aria-labelledby="buViewTitle">
+    <div class="bu-workspace-header">
+      <div>
+        <h2 id="buViewTitle" style="margin:0;font-size:17px;">Backup Detail (BU) Recipe Editor</h2>
+        <div id="buViewSubhead" class="meta-line"></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span id="buFreshnessBadge" class="badge badge-muted hidden"></span>
+        <button id="buCloseTabBtn" class="btn btn-sm" type="button">&times; Close Tab</button>
+      </div>
+    </div>
+
+    <div class="bu-workspace-body">
+      <!-- LEFT PANE: SOURCE & LIVE PREVIEW PDF VIEWER -->
+      <div class="bu-viewer-pane">
+        <div class="bu-viewer-toolbar">
+          <div class="bucket-tabs">
+            <button id="buTabOriginalBtn" class="bucket-tab active" type="button">Original Source</button>
+            <button id="buTabPreviewBtn" class="bucket-tab" type="button">Rendered BU Preview</button>
+          </div>
+          <span id="buPageCountBadge" class="muted" style="font-size:12px;">Loading document...</span>
+        </div>
+        <div id="buStickyWarningBanner" class="banner-pending hidden" style="margin:8px 10px 0 10px;padding:6px 10px;font-size:12px;"></div>
+        <div class="bu-iframe-wrap">
+          <iframe id="buPdfIframe" title="BU Document Viewer"></iframe>
+        </div>
+      </div>
+
+      <!-- RIGHT PANE: SIMPLIFIED RECIPE CONTROLS -->
+      <div class="bu-controls-pane">
+        <div class="bu-section">
+          <div class="bu-section-title">Binder Inclusion &amp; Bookmark</div>
+          <label class="bu-check-row" title="Unchecking keeps this recipe saved without including the document in _TA_BU_Detail.pdf.">
+            <input id="buIncludeCheckbox" type="checkbox" checked>
+            <span>Include this artifact in <code>_TA_BU_Detail.pdf</code></span>
+          </label>
+          <div class="bu-field-grid">
+            <label class="bu-field" style="flex:1;" title="Sets the PDF bookmark and Table of Contents title in _TA_BU_Detail.pdf.">
+              <span>Bookmark / TOC Title</span>
+              <input id="buBookmarkTitleInput" type="text" maxlength="140" placeholder="e.g. 1. W-2 — Employer">
+            </label>
+            <label class="bu-field" style="width:82px;" title="Lower numbers appear earlier in _TA_BU_Detail.pdf (checklist slots default to 10, 20, 30...; extra uploads default to 1000+).">
+              <span>Sort Order</span>
+              <input id="buSortOrderInput" type="number" step="1" min="0" value="10">
+            </label>
+          </div>
+        </div>
+
+        <div class="bu-section">
+          <div class="bu-section-title">Page Selection</div>
+          <label class="bu-field">
+            <input id="buPagesInput" type="text" placeholder="Pages (blank = all, e.g. 1, 3-5)">
+          </label>
+        </div>
+
+        <div class="bu-section">
+          <div class="bu-section-title">BU Binder Note</div>
+          <label class="bu-field">
+            <textarea id="buBannerNoteInput" rows="2" maxlength="2000" placeholder="Enter text to include in top banner..."></textarea>
+          </label>
+        </div>
+
+        <div class="bu-section">
+          <div class="toolbar" style="margin-bottom:6px;">
+            <span class="bu-section-title" style="margin:0;">Per-Page Sticky Notes</span>
+            <button id="buAddStickyNoteBtn" class="btn btn-sm" type="button">+ Add Note</button>
+          </div>
+          <div id="buStickyNotesList" class="bu-sticky-list"></div>
+        </div>
+
+        <div id="buViewError" class="banner-error hidden" style="margin-top:4px;"></div>
+
+        <div class="bu-workspace-footer">
+          <button id="buPreviewBtn" class="btn btn-sm" type="button">Preview Result</button>
+          <div style="display:flex;gap:8px;">
+            <button id="buDeleteBtn" class="btn btn-sm btn-danger hidden" type="button">Remove Recipe</button>
+            <button id="buSaveBtn" class="btn btn-sm btn-primary" type="button">Save BU Recipe</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <div id="toast" class="toast"></div>
-  <script src="/js/uber.js?v=1.1"></script>
+  <script src="/js/uber.js?v=1.3"></script>
 </body>
 </html>

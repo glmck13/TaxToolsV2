@@ -9,13 +9,14 @@ Requires an active row in `engaged_clients` for (qbo_id, tax_year) and merges:
   3. Immutable SharePoint `listItemUniqueId` URLs (`file_extractions` + `build_smart_sp_url`)
   4. Human workflow flags (`client_workflow`)
   5. Preparer verification checkmarks, manual overrides, notes, and promoted uploads (`preparer_annotations`)
+  6. Declarative Backup Detail (BU) recipes & freshness status (`bu_recipes`)
 """
 
 import json
 import os
 import posixpath
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 from uber_core import (
@@ -165,6 +166,55 @@ def build_smart_sp_url(
     return f"{origin}{lib_root}/Forms/AllItems.aspx?id={encoded_id}&parent={encoded_parent}"
 
 
+def _serialize_bu_recipes(
+    recipe_rows: List,
+    sha_by_path: Dict[str, str],
+) -> Tuple[List[dict], Dict[Tuple[str, str], dict], int]:
+    bu_list: List[dict] = []
+    bu_by_key_path: Dict[Tuple[str, str], dict] = {}
+    included_count = 0
+
+    for r in recipe_rows:
+        item_key = r["item_key"]
+        rel_path = r["rel_path"]
+        is_inc = bool(r["is_included"])
+        if is_inc:
+            included_count += 1
+
+        live_sha = sha_by_path.get(rel_path) or ""
+        saved_sha = r["source_sha256"] or ""
+        if not live_sha:
+            freshness = "MISSING_FILE"
+        elif saved_sha and saved_sha != live_sha:
+            freshness = "STALE_SHA"
+        else:
+            freshness = "CURRENT"
+
+        try:
+            parsed_recipe = json.loads(r["recipe_json"]) if r["recipe_json"] else {}
+        except Exception:
+            parsed_recipe = {}
+
+        rec_obj = {
+            "item_key": item_key,
+            "rel_path": rel_path,
+            "source_sha256": saved_sha,
+            "live_sha256": live_sha,
+            "source_sp_unique_id": r["source_sp_unique_id"],
+            "sort_order": int(r["sort_order"]),
+            "is_included": is_inc,
+            "bookmark_title": r["bookmark_title"] or "",
+            "freshness": freshness,
+            "recipe": parsed_recipe,
+            "updated_by": r["updated_by"],
+            "updated_at": r["updated_at"],
+        }
+        bu_list.append(rec_obj)
+        bu_by_key_path[(item_key, rel_path)] = rec_obj
+
+    return bu_list, bu_by_key_path, included_count
+
+
 def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
     """
     Reusable builder shared by both `uberapp_client.py` (live JSON API)
@@ -183,7 +233,9 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 lifecycle_stage, assigned_preparer, refresh_pending,
                 refresh_requested_by, refresh_requested_at,
                 pa_event_pending, pa_last_event_at, last_error,
-                archived_rel_path, archived_sp_unique_id, archived_at, archived_by
+                archived_rel_path, archived_sp_unique_id,
+                bu_archived_rel_path, bu_archived_sp_unique_id,
+                archived_at, archived_by
             FROM client_workflow
             WHERE qbo_id = ? AND tax_year = ?
             """,
@@ -210,7 +262,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
 
         file_rows = conn.execute(
             """
-            SELECT rel_path, sp_unique_id
+            SELECT rel_path, sp_unique_id, sha256
             FROM file_extractions
             WHERE qbo_id = ? AND tax_year = ?
             """,
@@ -225,11 +277,30 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             """,
             (qbo_id, tax_year),
         ).fetchall()
+
+        recipe_rows = conn.execute(
+            """
+            SELECT item_key, rel_path, source_sha256, source_sp_unique_id,
+                   sort_order, is_included, bookmark_title, recipe_json,
+                   updated_by, updated_at
+            FROM bu_recipes
+            WHERE qbo_id = ? AND tax_year = ?
+            ORDER BY sort_order ASC, item_key ASC, rel_path ASC
+            """,
+            (qbo_id, tax_year),
+        ).fetchall()
     finally:
         conn.close()
 
     client_name = engaged_row["client_name"]
     sp_folder = engaged_row["sp_folder"]
+
+    sha_by_path: Dict[str, str] = {
+        row["rel_path"]: row["sha256"] for row in file_rows if row["sha256"]
+    }
+    bu_recipes, bu_by_key_path, bu_included_count = _serialize_bu_recipes(
+        recipe_rows, sha_by_path
+    )
 
     # Engaged client exists in pipeline, awaiting initial daemon scan
     if not recon_row:
@@ -254,6 +325,9 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "last_error": wf_row["last_error"],
                 "archived_rel_path": None,
                 "archived_sp_url": None,
+                "bu_archived_rel_path": None,
+                "bu_archived_sp_url": None,
+                "bu_included_count": bu_included_count,
                 "archived_at": None,
                 "archived_by": None,
             },
@@ -261,6 +335,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             "financial_rollup": {"totals": {}, "formatted_summary": ""},
             "checklist_slots": [],
             "extra_uploads": [],
+            "bu_recipes": bu_recipes,
         }
 
     uid_by_path: Dict[str, Optional[str]] = {
@@ -327,12 +402,16 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 or uid_by_path.get(rp)
                 or uid_by_path.get(container_rp)
             )
+            file_sha = sha_by_path.get(rp) or sha_by_path.get(container_rp) or ""
+            bu_rec = bu_by_key_path.get((ann_key, rp)) or bu_by_key_path.get((f"slot:{idx}", rp))
             enriched_matched.append(
                 {
                     "rel_path": rp,
                     "page": pg,
                     "sp_unique_id": uid,
+                    "sha256": file_sha,
                     "sp_url": build_smart_sp_url(sp_folder, rp, uid, page=pg),
+                    "bu_recipe": bu_rec,
                 }
             )
 
@@ -383,6 +462,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             or uid_by_path.get(fp)
             or uid_by_path.get(container_fp)
         )
+        file_sha = sha_by_path.get(fp) or sha_by_path.get(container_fp) or ""
         ann_key = _build_extra_item_key(fp, ex_page)
         ann = ann_by_key.get(
             ann_key,
@@ -395,6 +475,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             },
         )
         sp_url = build_smart_sp_url(sp_folder, fp, uid, page=ex_page)
+        bu_rec = bu_by_key_path.get((ann_key, fp)) or bu_by_key_path.get((f"extra:{fp}", fp))
 
         if ann["manual_status"] in PROMOTED_EXTRA_STATUSES:
             next_idx = (
@@ -415,7 +496,9 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                             "rel_path": fp,
                             "page": ex_page,
                             "sp_unique_id": uid,
+                            "sha256": file_sha,
                             "sp_url": sp_url,
+                            "bu_recipe": bu_rec,
                         }
                     ],
                     "superseded_files": [],
@@ -436,9 +519,11 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 "suggested_filename": ex.get("suggested_filename") or fp,
                 "flag": ex.get("flag"),
                 "sp_unique_id": uid,
+                "sha256": file_sha,
                 "sp_url": sp_url,
                 "mined_nuggets": ex.get("mined_nuggets") or [],
                 "annotation": ann,
+                "bu_recipe": bu_rec,
             }
         )
 
@@ -459,6 +544,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
         )
 
     archived_uid = wf_row["archived_sp_unique_id"]
+    bu_archived_uid = wf_row["bu_archived_sp_unique_id"]
 
     return {
         "ok": True,
@@ -482,6 +568,9 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             "last_error": wf_row["last_error"],
             "archived_rel_path": wf_row["archived_rel_path"],
             "archived_sp_url": build_durable_sp_url(archived_uid),
+            "bu_archived_rel_path": wf_row["bu_archived_rel_path"],
+            "bu_archived_sp_url": build_durable_sp_url(bu_archived_uid),
+            "bu_included_count": bu_included_count,
             "archived_at": wf_row["archived_at"],
             "archived_by": wf_row["archived_by"],
         },
@@ -489,6 +578,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
         "financial_rollup": financial_rollup,
         "checklist_slots": merged_slots,
         "extra_uploads": merged_extras,
+        "bu_recipes": bu_recipes,
     }
 
 
