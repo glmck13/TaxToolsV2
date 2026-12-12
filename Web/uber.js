@@ -64,6 +64,10 @@
       .replace(/'/g, "&#39;");
   }
 
+  function formatBucketLabel(bucket) {
+    return String(bucket ?? "").replace(/_/g, " / ");
+  }
+
   function buildExtraItemKey(filePath, page = null) {
     const pg = Number(page);
     if (Number.isInteger(pg) && pg > 0) {
@@ -904,7 +908,7 @@
         return `
           <tr class="${ann.is_verified ? "row-verified" : ""}">
             <td>
-              <span class="doc-type-tag">${escapeHtml(ex.preparer_bucket)}</span>
+              <span class="doc-type-tag">${escapeHtml(formatBucketLabel(ex.preparer_bucket))}</span>
               ${flagHtml}
             </td>
             <td>${fileLink}${buBtn}</td>
