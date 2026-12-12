@@ -27,7 +27,7 @@ from typing import Any, Dict
 from urllib.parse import parse_qs
 
 from uber_core import (
-    build_extra_item_key,
+    build_item_context_map_from_recon,
     connect_db,
     get_default_tax_year,
     get_engaged_client,
@@ -64,52 +64,19 @@ def _build_slot_context_map(
     Maps `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]') to
     `{"checklist_label": ..., "mined_nuggets": ...}` from `client_reconciliations`.
     """
-    ctx_map: Dict[str, Dict[str, Any]] = {}
     row = conn.execute(
         "SELECT reconciliation_json FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?",
         (qbo_id, tax_year),
     ).fetchone()
     if not row or not row["reconciliation_json"]:
-        return ctx_map
+        return {}
 
     try:
         recon = json.loads(row["reconciliation_json"])
     except Exception:
-        return ctx_map
+        return {}
 
-    for slot in recon.get("checklist_results") or []:
-        if not isinstance(slot, dict) or "slot_index" not in slot:
-            continue
-        try:
-            idx = int(slot["slot_index"])
-        except (TypeError, ValueError):
-            continue
-        doc_type = str(slot.get("expected_doc_type") or "").strip().upper()
-        ctext = str(slot.get("checklist_text") or "").strip()
-        label = f"{doc_type}: {ctext}" if doc_type and ctext else (ctext or doc_type or f"Slot {idx + 1}")
-        nuggets = slot.get("mined_nuggets") if isinstance(slot.get("mined_nuggets"), list) else []
-        ctx_map[f"slot:{idx}"] = {
-            "checklist_label": label,
-            "mined_nuggets": nuggets,
-        }
-
-    for ex in recon.get("extra_or_unmatched_uploads") or []:
-        if not isinstance(ex, dict):
-            continue
-        fp = str(ex.get("file_path") or "").strip()
-        if not fp:
-            continue
-        raw_pg = ex.get("page")
-        pg = raw_pg if isinstance(raw_pg, int) and raw_pg > 0 else None
-        key = build_extra_item_key(fp, pg)
-        label = str(ex.get("detected_summary") or fp).strip()
-        nuggets = ex.get("mined_nuggets") if isinstance(ex.get("mined_nuggets"), list) else []
-        ctx_map[key] = {
-            "checklist_label": label,
-            "mined_nuggets": nuggets,
-        }
-
-    return ctx_map
+    return build_item_context_map_from_recon(recon)
 
 
 def _send_binder_pdf(

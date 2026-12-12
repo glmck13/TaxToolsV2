@@ -96,9 +96,98 @@ def is_valid_item_key(item_key: Optional[str]) -> bool:
 
 def build_extra_item_key(file_path: str, page: Optional[int] = None) -> str:
     """Canonical `preparer_annotations.item_key` builder for extra/promoted uploads."""
-    if isinstance(page, int) and page > 0:
+    if isinstance(page, int) and not isinstance(page, bool) and page > 0:
         return f"extra:{file_path}#p{page}"
     return f"extra:{file_path}"
+
+
+def normalize_extra_page(raw_page: Any) -> Optional[int]:
+    """Normalizes a positive integer page number from extra/matched file metadata."""
+    if isinstance(raw_page, int) and not isinstance(raw_page, bool) and raw_page > 0:
+        return raw_page
+    return None
+
+
+def resolve_slot_promotion_info(
+    slot: Dict[str, Any],
+    default_origin: str = "proconnect",
+) -> Tuple[str, Optional[str], Optional[int]]:
+    """
+    Returns `(origin, promoted_from_path, promoted_page)` for a reconciliation slot.
+    """
+    origin = str(slot.get("origin") or default_origin).strip() or default_origin
+    matched_raw = slot.get("matched_files") or []
+    first_matched = matched_raw[0] if matched_raw and isinstance(matched_raw[0], dict) else None
+
+    promoted_path = slot.get("promoted_from_path")
+    if not promoted_path and origin.lower() == "auto_promoted" and first_matched:
+        promoted_path = first_matched.get("rel_path")
+
+    promoted_page = normalize_extra_page(first_matched.get("page")) if (
+        origin.lower() == "auto_promoted" and first_matched
+    ) else None
+
+    return origin, (str(promoted_path) if promoted_path else None), promoted_page
+
+
+def format_slot_checklist_label(slot: Dict[str, Any], fallback: str = "") -> str:
+    """Formats a slot's document type + description into a consistent BU banner label."""
+    doc_type = str(slot.get("expected_doc_type") or "").strip().upper()
+    ctext = str(slot.get("checklist_text") or slot.get("text") or "").strip()
+    if doc_type and ctext:
+        return f"{doc_type}: {ctext}"
+    return ctext or doc_type or fallback
+
+
+def build_item_context_map_from_recon(
+    recon: Optional[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Maps `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]') to
+    `{"checklist_label": ..., "mined_nuggets": ...}` from a parsed `reconciliation_json` dict.
+    """
+    ctx_map: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(recon, dict):
+        return ctx_map
+
+    for slot in recon.get("checklist_results") or []:
+        if not isinstance(slot, dict) or "slot_index" not in slot:
+            continue
+        try:
+            idx = int(slot["slot_index"])
+        except (TypeError, ValueError):
+            continue
+        label = format_slot_checklist_label(slot, fallback=f"Slot {idx + 1}")
+        nuggets = (
+            slot.get("mined_nuggets")
+            if isinstance(slot.get("mined_nuggets"), list)
+            else []
+        )
+        ctx_map[f"slot:{idx}"] = {
+            "checklist_label": label,
+            "mined_nuggets": nuggets,
+        }
+
+    for ex in recon.get("extra_or_unmatched_uploads") or []:
+        if not isinstance(ex, dict):
+            continue
+        fp = str(ex.get("file_path") or "").strip()
+        if not fp:
+            continue
+        pg = normalize_extra_page(ex.get("page"))
+        key = build_extra_item_key(fp, pg)
+        label = str(ex.get("detected_summary") or fp).strip()
+        nuggets = (
+            ex.get("mined_nuggets")
+            if isinstance(ex.get("mined_nuggets"), list)
+            else []
+        )
+        ctx_map[key] = {
+            "checklist_label": label,
+            "mined_nuggets": nuggets,
+        }
+
+    return ctx_map
 
 
 # =============================================================================
@@ -410,28 +499,19 @@ def recompute_effective_reconciliation_stats(
             if ms == PROMOTED_EXTRA_STATUS:
                 promoted_extras.add(extra_suffix)
 
-    recon = json.loads(recon_row["reconciliation_json"])
+    try:
+        recon = json.loads(recon_row["reconciliation_json"])
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Malformed reconciliation_json for qbo_id={qbo_id!r}, tax_year={tax_year!r}: {exc}"
+        ) from exc
     checklist_source = str(recon.get("checklist_source") or "proconnect").strip().lower()
     slots = [dict(s) for s in (recon.get("checklist_results") or [])]
 
     for s in slots:
         idx = int(s["slot_index"])
-        origin = (s.get("origin") or "").strip().lower()
-        matched_raw = s.get("matched_files") or []
-        promoted_path = (
-            s.get("promoted_from_path")
-            or (
-                matched_raw[0].get("rel_path")
-                if origin == "auto_promoted" and matched_raw
-                else None
-            )
-        )
-        promoted_page = (
-            matched_raw[0].get("page")
-            if origin == "auto_promoted" and matched_raw
-            else None
-        )
-        if origin == "auto_promoted" and promoted_path:
+        origin, promoted_path, promoted_page = resolve_slot_promotion_info(s)
+        if origin.lower() == "auto_promoted" and promoted_path:
             promoted_suffix = build_extra_item_key(promoted_path, promoted_page).split(":", 1)[1]
             override_status = extra_overrides.get(promoted_suffix) or extra_overrides.get(promoted_path)
         else:
@@ -441,8 +521,7 @@ def recompute_effective_reconciliation_stats(
     remaining_extras = []
     for ex in recon.get("extra_or_unmatched_uploads") or []:
         fp = ex.get("file_path") or ""
-        raw_pg = ex.get("page")
-        ex_page = raw_pg if isinstance(raw_pg, int) and raw_pg > 0 else None
+        ex_page = normalize_extra_page(ex.get("page"))
         ex_suffix = build_extra_item_key(fp, ex_page).split(":", 1)[1]
         if ex_suffix in promoted_extras or (ex_page is None and fp in promoted_extras):
             slots.append(

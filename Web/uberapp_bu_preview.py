@@ -31,10 +31,10 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from uber_core import (
-    build_extra_item_key,
+    build_item_context_map_from_recon,
     connect_db,
     get_default_tax_year,
     get_engaged_client,
@@ -79,47 +79,32 @@ def _hydrate_item_context(
     Looks up `checklist_label` and `mined_nuggets` from `client_reconciliations`
     for `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]').
     """
+    fallback_label = Path(rel_path).name
     if not item_key:
-        return Path(rel_path).name, []
+        return fallback_label, []
 
     row = conn.execute(
         "SELECT reconciliation_json FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?",
         (qbo_id, tax_year),
     ).fetchone()
     if not row or not row["reconciliation_json"]:
-        return Path(rel_path).name, []
+        return fallback_label, []
 
     try:
         recon = json.loads(row["reconciliation_json"])
     except Exception:
-        return Path(rel_path).name, []
+        return fallback_label, []
 
-    if item_key.startswith("slot:"):
-        try:
-            target_idx = int(item_key.split(":", 1)[1])
-        except ValueError:
-            return Path(rel_path).name, []
-        for slot in recon.get("checklist_results") or []:
-            if int(slot.get("slot_index", -1)) == target_idx:
-                doc_type = str(slot.get("expected_doc_type") or "").strip().upper()
-                ctext = str(slot.get("checklist_text") or "").strip()
-                label = f"{doc_type}: {ctext}" if doc_type and ctext else (ctext or doc_type or rel_path)
-                nuggets = slot.get("mined_nuggets") if isinstance(slot.get("mined_nuggets"), list) else []
-                return label, nuggets
+    ctx_map = build_item_context_map_from_recon(recon)
+    entry = ctx_map.get(item_key)
+    if entry is None and item_key.startswith("extra:") and rel_path:
+        entry = ctx_map.get(f"extra:{rel_path}")
+    if entry is None:
+        return fallback_label, []
 
-    if item_key.startswith("extra:"):
-        target_suffix = item_key.split(":", 1)[1]
-        for ex in recon.get("extra_or_unmatched_uploads") or []:
-            fp = str(ex.get("file_path") or "")
-            raw_pg = ex.get("page")
-            pg = raw_pg if isinstance(raw_pg, int) and raw_pg > 0 else None
-            ex_suffix = build_extra_item_key(fp, pg).split(":", 1)[1]
-            if ex_suffix == target_suffix or fp == target_suffix or fp == rel_path:
-                label = str(ex.get("detected_summary") or fp or rel_path).strip()
-                nuggets = ex.get("mined_nuggets") if isinstance(ex.get("mined_nuggets"), list) else []
-                return label, nuggets
-
-    return Path(rel_path).name, []
+    label = str(entry.get("checklist_label") or fallback_label).strip() or fallback_label
+    nuggets = entry.get("mined_nuggets") if isinstance(entry.get("mined_nuggets"), list) else []
+    return label, nuggets
 
 
 def _send_preview_pdf(

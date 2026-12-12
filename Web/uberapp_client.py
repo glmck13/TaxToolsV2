@@ -16,16 +16,20 @@ import json
 import os
 import posixpath
 import re
+import sqlite3
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 from uber_core import (
     build_durable_sp_url,
+    build_extra_item_key,
     connect_db,
     evaluate_readiness,
     get_cgi_query_params,
     get_default_tax_year,
     get_engaged_client,
+    normalize_extra_page,
+    resolve_slot_promotion_info,
     send_error,
     send_json,
 )
@@ -55,12 +59,6 @@ ROLLUP_LABEL_MAP = {
 _CURRENCY_RE = re.compile(
     r"^\(?-?\$?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\)?$"
 )
-
-
-def _build_extra_item_key(file_path: str, page: Optional[int] = None) -> str:
-    if isinstance(page, int) and page > 0:
-        return f"extra:{file_path}#p{page}"
-    return f"extra:{file_path}"
 
 
 def _parse_dollar_amount(raw_val: str) -> Optional[float]:
@@ -215,19 +213,24 @@ def _serialize_bu_recipes(
     return bu_list, bu_by_key_path, included_count
 
 
-def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
+def build_merged_client_payload(
+    qbo_id: str,
+    tax_year: str,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Optional[dict]:
     """
     Reusable builder shared by both `uberapp_client.py` (live JSON API)
     and `uberapp_archive.py` (Phase 3 static HTML workpaper export).
     Returns None if (qbo_id, tax_year) is not present in `engaged_clients`.
     """
-    conn = connect_db()
+    owns_conn = conn is None
+    db = conn if conn is not None else connect_db()
     try:
-        engaged_row = get_engaged_client(conn, qbo_id, tax_year)
+        engaged_row = get_engaged_client(db, qbo_id, tax_year)
         if not engaged_row:
             return None
 
-        wf_row = conn.execute(
+        wf_row = db.execute(
             """
             SELECT
                 lifecycle_stage, assigned_preparer, refresh_pending,
@@ -247,7 +250,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
                 f"Data integrity violation: engaged_client ({qbo_id}, {tax_year}) is missing its client_workflow row."
             )
 
-        recon_row = conn.execute(
+        recon_row = db.execute(
             """
             SELECT
                 readiness_tier, blocker_count,
@@ -260,7 +263,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             (qbo_id, tax_year),
         ).fetchone()
 
-        file_rows = conn.execute(
+        file_rows = db.execute(
             """
             SELECT rel_path, sp_unique_id, sha256
             FROM file_extractions
@@ -269,7 +272,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             (qbo_id, tax_year),
         ).fetchall()
 
-        ann_rows = conn.execute(
+        ann_rows = db.execute(
             """
             SELECT item_key, is_verified, manual_status, preparer_note, updated_by, updated_at
             FROM preparer_annotations
@@ -278,7 +281,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             (qbo_id, tax_year),
         ).fetchall()
 
-        recipe_rows = conn.execute(
+        recipe_rows = db.execute(
             """
             SELECT item_key, rel_path, source_sha256, source_sp_unique_id,
                    sort_order, is_included, bookmark_title, recipe_json,
@@ -290,7 +293,8 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             (qbo_id, tax_year),
         ).fetchall()
     finally:
-        conn.close()
+        if owns_conn:
+            db.close()
 
     client_name = engaged_row["client_name"]
     sp_folder = engaged_row["sp_folder"]
@@ -359,24 +363,12 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
 
     for slot in recon.get("checklist_results") or []:
         idx = int(slot["slot_index"])
-        origin = slot.get("origin") or default_origin
-        matched_raw = slot.get("matched_files") or []
-        promoted_path = (
-            slot.get("promoted_from_path")
-            or (
-                matched_raw[0].get("rel_path")
-                if origin == "auto_promoted" and matched_raw
-                else None
-            )
-        )
-        promoted_page = (
-            matched_raw[0].get("page")
-            if origin == "auto_promoted" and matched_raw
-            else None
+        origin, promoted_path, promoted_page = resolve_slot_promotion_info(
+            slot, default_origin=default_origin
         )
         ann_key = (
-            _build_extra_item_key(promoted_path, promoted_page)
-            if (origin == "auto_promoted" and promoted_path)
+            build_extra_item_key(promoted_path, promoted_page)
+            if (origin.lower() == "auto_promoted" and promoted_path)
             else f"slot:{idx}"
         )
         ann = ann_by_key.get(
@@ -454,8 +446,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
     merged_extras = []
     for ex in recon.get("extra_or_unmatched_uploads") or []:
         fp = ex.get("file_path") or ""
-        raw_pg = ex.get("page")
-        ex_page = raw_pg if isinstance(raw_pg, int) and raw_pg > 0 else None
+        ex_page = normalize_extra_page(ex.get("page"))
         container_fp = fp.split(" -> ", 1)[0].strip()
         uid = (
             ex.get("sp_unique_id")
@@ -463,7 +454,7 @@ def build_merged_client_payload(qbo_id: str, tax_year: str) -> Optional[dict]:
             or uid_by_path.get(container_fp)
         )
         file_sha = sha_by_path.get(fp) or sha_by_path.get(container_fp) or ""
-        ann_key = _build_extra_item_key(fp, ex_page)
+        ann_key = build_extra_item_key(fp, ex_page)
         ann = ann_by_key.get(
             ann_key,
             {

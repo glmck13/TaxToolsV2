@@ -143,7 +143,7 @@ def normalize_recipe_dict(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "note": str(raw_banner.get("note") or "").strip()[:2000],
     }
 
-    raw_hl = data.get("highlights") if isinstance(data.get("highlights"), dict) else {}
+    raw_hl = data.get("highlights") if isinstance(raw_hl := data.get("highlights"), dict) else {}
     mined_terms = [
         str(t).strip()
         for t in (raw_hl.get("mined_terms") or [])
@@ -349,12 +349,31 @@ def resolve_source_file_path(
 # =============================================================================
 # MULTI-FORMAT DOCUMENT NORMALIZATION -> UPRIGHT IN-MEMORY PYMUPDF DOCUMENT
 # =============================================================================
-def _prune_old_cache_files() -> None:
+def _get_cache_dir() -> Optional[Path]:
+    uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "default"
+    candidates = [
+        CACHE_DIR,
+        Path(tempfile.gettempdir()) / f"uber_bu_cache_{uid_tag}",
+    ]
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if os.access(cand, os.W_OK | os.X_OK):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _prune_old_cache_files(cache_dir: Optional[Path] = None) -> None:
+    target_dir = cache_dir or _get_cache_dir()
+    if not target_dir:
+        return
     try:
-        if not CACHE_DIR.is_dir():
+        if not target_dir.is_dir():
             return
         cutoff = time.time() - CACHE_TTL_SECONDS
-        for entry in CACHE_DIR.iterdir():
+        for entry in target_dir.iterdir():
             try:
                 if entry.is_file() and entry.stat().st_mtime < cutoff:
                     entry.unlink(missing_ok=True)
@@ -365,6 +384,11 @@ def _prune_old_cache_files() -> None:
 
 
 def _run_subprocess(cmd: List[str], timeout: int = 60) -> None:
+    if not cmd:
+        raise RecipeExecutionError("Empty subprocess command.")
+    binary = cmd[0]
+    if shutil.which(binary) is None and not Path(binary).is_file():
+        raise RecipeExecutionError(f"Required external tool '{binary}' is not available.")
     proc = subprocess.run(cmd, capture_output=True, text=True, shell=False, timeout=timeout)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
@@ -571,14 +595,18 @@ def normalize_to_pdf(abs_path: Path, cache_key: Optional[str] = None) -> fitz.Do
 
     ext = abs_path.suffix.lower()
     safe_key = re.sub(r"[^a-zA-Z0-9_-]", "", cache_key or "")
-    cache_file = (CACHE_DIR / f"{safe_key}.pdf") if safe_key else None
+    active_cache_dir = _get_cache_dir() if safe_key else None
+    cache_file = (active_cache_dir / f"{safe_key}.pdf") if (active_cache_dir and safe_key) else None
 
     if cache_file and cache_file.is_file():
         try:
             age = time.time() - cache_file.stat().st_mtime
             if age <= CACHE_TTL_SECONDS:
-                return fitz.open(str(cache_file))
-        except OSError:
+                cached_doc = fitz.open(str(cache_file))
+                if len(cached_doc) > 0:
+                    return cached_doc
+                cached_doc.close()
+        except Exception:
             pass
 
     if ext == ".pdf":
@@ -588,15 +616,17 @@ def normalize_to_pdf(abs_path: Path, cache_key: Optional[str] = None) -> fitz.Do
 
     norm_doc = _open_and_normalize_pdf_bytes(raw_bytes, abs_path.name)
 
-    if cache_file:
+    if cache_file and active_cache_dir:
+        tmp_cache = cache_file.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
         try:
-            _prune_old_cache_files()
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_cache = cache_file.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+            _prune_old_cache_files(active_cache_dir)
             norm_doc.save(str(tmp_cache), deflate=True)
             os.replace(tmp_cache, cache_file)
         except Exception:
-            pass
+            try:
+                tmp_cache.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return norm_doc
 

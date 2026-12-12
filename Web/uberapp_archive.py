@@ -29,9 +29,12 @@ from uber_core import (
     build_durable_sp_url,
     build_extra_item_key,
     connect_db,
+    format_slot_checklist_label,
     get_default_tax_year,
     get_doc_root,
+    normalize_extra_page,
     read_cgi_json_body,
+    resolve_slot_promotion_info,
     sanitize_actor,
     send_error,
     send_json,
@@ -80,24 +83,20 @@ def _build_slot_context_map(payload: dict) -> Dict[str, Dict[str, Any]]:
     ctx_map: Dict[str, Dict[str, Any]] = {}
     for s in payload.get("checklist_slots") or []:
         idx = int(s["slot_index"])
-        doc_type = str(s.get("expected_doc_type") or "").strip().upper()
-        ctext = str(s.get("checklist_text") or "").strip()
-        label = f"{doc_type}: {ctext}" if doc_type and ctext else (ctext or doc_type)
+        label = format_slot_checklist_label(s)
         entry = {
             "checklist_label": label,
             "mined_nuggets": s.get("mined_nuggets") or [],
         }
         ctx_map[f"slot:{idx}"] = entry
-        promoted_fp = s.get("promoted_from_path")
+        _, promoted_fp, promoted_pg = resolve_slot_promotion_info(s)
         if promoted_fp:
-            matched_raw = s.get("matched_files") or []
-            pg = matched_raw[0].get("page") if matched_raw else None
-            ctx_map[build_extra_item_key(promoted_fp, pg)] = entry
+            ctx_map[build_extra_item_key(promoted_fp, promoted_pg)] = entry
             ctx_map[f"extra:{promoted_fp}"] = entry
 
     for ex in payload.get("extra_uploads") or []:
         fp = str(ex.get("file_path") or "")
-        pg = ex.get("page") if isinstance(ex.get("page"), int) else None
+        pg = normalize_extra_page(ex.get("page"))
         entry = {
             "checklist_label": str(ex.get("detected_summary") or fp).strip(),
             "mined_nuggets": ex.get("mined_nuggets") or [],
@@ -467,94 +466,91 @@ def main() -> None:
         send_error("Preparer initials/name ('actor') are required to archive a return.", status_code=400)
         return
 
-    merged = build_merged_client_payload(qbo_id, tax_year)
-    if merged is None:
-        send_error(f"Client QBO ID '{qbo_id}' not found.", status_code=404)
-        return
-
-    if merged.get("not_scanned_yet"):
-        send_error("Cannot archive a client that has not been scanned yet.", status_code=400)
-        return
-
-    wf = merged.get("workflow") or {}
-    if wf.get("lifecycle_stage") == "Filed_Archived":
-        send_error("This client return is already locked in 'Filed_Archived' state.", status_code=409)
-        return
-
-    sp_folder = (merged.get("sp_folder") or "").strip()
-    if not sp_folder:
-        send_error("Client has no mapped SharePoint folder; cannot write archival artifact.", status_code=400)
-        return
-
-    now_iso = utc_now_iso()
-
-    # 1. Compile & upload Backup Detail (BU) PDF binder if >= 1 included recipe exists
-    bu_pdf_bytes: Optional[bytes] = None
-    bu_meta: Dict[str, Any] = {"recipe_count": 0, "total_pages": 0, "warnings": []}
-    conn_read = connect_db()
-    try:
-        bu_pdf_bytes, bu_meta = compile_master_binder(
-            conn=conn_read,
-            qbo_id=qbo_id,
-            tax_year=tax_year,
-            client_name=merged["client_name"],
-            sp_folder=sp_folder,
-            archived_by=actor,
-            archived_at=now_iso,
-            slot_context_by_key=_build_slot_context_map(merged),
-            strict=False,
-        )
-    except Exception as e:
-        send_error(f"Backup Detail binder compilation failed: {e}", status_code=500)
-        return
-    finally:
-        conn_read.close()
-
-    bu_rel_sp_path: Optional[str] = None
-    bu_archived_unique_id: Optional[str] = None
-    bu_archived_sp_url: Optional[str] = None
-    if bu_pdf_bytes is not None:
-        bu_filename = f"_TA_BU_Detail_{tax_year}.pdf"
-        try:
-            bu_rel_sp_path, bu_archived_unique_id = upload_archive_via_graph(
-                sp_folder=sp_folder,
-                tax_year=tax_year,
-                artifact_filename=bu_filename,
-                content_bytes=bu_pdf_bytes,
-                content_type="application/pdf",
-            )
-            bu_archived_sp_url = build_durable_sp_url(bu_archived_unique_id)
-        except Exception as e:
-            send_error(f"SharePoint Graph upload failed for BU Detail PDF: {e}", status_code=500)
-            return
-
-    # 2. Render & upload static HTML Workpaper Summary (linking to BU Detail PDF if created)
-    artifact_filename = f"_TA_Workpaper_Summary_{tax_year}.html"
-    html_content = render_archival_workpaper_html(
-        merged,
-        archived_by=actor,
-        archived_at=now_iso,
-        bu_rel_path=bu_rel_sp_path,
-        bu_sp_url=bu_archived_sp_url,
-    )
-    html_bytes = html_content.encode("utf-8")
-
-    try:
-        rel_sp_path, archived_unique_id = upload_archive_via_graph(
-            sp_folder=sp_folder,
-            tax_year=tax_year,
-            artifact_filename=artifact_filename,
-            content_bytes=html_bytes,
-            content_type="text/html; charset=utf-8",
-        )
-    except Exception as e:
-        send_error(f"SharePoint Graph upload failed: {e}", status_code=500)
-        return
-
-    archived_sp_url = build_durable_sp_url(archived_unique_id)
-
     conn = connect_db()
     try:
+        merged = build_merged_client_payload(qbo_id, tax_year, conn=conn)
+        if merged is None:
+            send_error(f"Client QBO ID '{qbo_id}' not found.", status_code=404)
+            return
+
+        if merged.get("not_scanned_yet"):
+            send_error("Cannot archive a client that has not been scanned yet.", status_code=400)
+            return
+
+        wf = merged.get("workflow") or {}
+        if wf.get("lifecycle_stage") == "Filed_Archived":
+            send_error("This client return is already locked in 'Filed_Archived' state.", status_code=409)
+            return
+
+        sp_folder = (merged.get("sp_folder") or "").strip()
+        if not sp_folder:
+            send_error("Client has no mapped SharePoint folder; cannot write archival artifact.", status_code=400)
+            return
+
+        now_iso = utc_now_iso()
+
+        # 1. Compile & upload Backup Detail (BU) PDF binder if >= 1 included recipe exists
+        bu_pdf_bytes: Optional[bytes] = None
+        bu_meta: Dict[str, Any] = {"recipe_count": 0, "total_pages": 0, "warnings": []}
+        try:
+            bu_pdf_bytes, bu_meta = compile_master_binder(
+                conn=conn,
+                qbo_id=qbo_id,
+                tax_year=tax_year,
+                client_name=merged["client_name"],
+                sp_folder=sp_folder,
+                archived_by=actor,
+                archived_at=now_iso,
+                slot_context_by_key=_build_slot_context_map(merged),
+                strict=False,
+            )
+        except Exception as e:
+            send_error(f"Backup Detail binder compilation failed: {e}", status_code=500)
+            return
+
+        bu_rel_sp_path: Optional[str] = None
+        bu_archived_unique_id: Optional[str] = None
+        bu_archived_sp_url: Optional[str] = None
+        if bu_pdf_bytes is not None:
+            bu_filename = f"_TA_BU_Detail_{tax_year}.pdf"
+            try:
+                bu_rel_sp_path, bu_archived_unique_id = upload_archive_via_graph(
+                    sp_folder=sp_folder,
+                    tax_year=tax_year,
+                    artifact_filename=bu_filename,
+                    content_bytes=bu_pdf_bytes,
+                    content_type="application/pdf",
+                )
+                bu_archived_sp_url = build_durable_sp_url(bu_archived_unique_id)
+            except Exception as e:
+                send_error(f"SharePoint Graph upload failed for BU Detail PDF: {e}", status_code=500)
+                return
+
+        # 2. Render & upload static HTML Workpaper Summary (linking to BU Detail PDF if created)
+        artifact_filename = f"_TA_Workpaper_Summary_{tax_year}.html"
+        html_content = render_archival_workpaper_html(
+            merged,
+            archived_by=actor,
+            archived_at=now_iso,
+            bu_rel_path=bu_rel_sp_path,
+            bu_sp_url=bu_archived_sp_url,
+        )
+        html_bytes = html_content.encode("utf-8")
+
+        try:
+            rel_sp_path, archived_unique_id = upload_archive_via_graph(
+                sp_folder=sp_folder,
+                tax_year=tax_year,
+                artifact_filename=artifact_filename,
+                content_bytes=html_bytes,
+                content_type="text/html; charset=utf-8",
+            )
+        except Exception as e:
+            send_error(f"SharePoint Graph upload failed: {e}", status_code=500)
+            return
+
+        archived_sp_url = build_durable_sp_url(archived_unique_id)
+
         with conn:
             conn.execute(
                 """
