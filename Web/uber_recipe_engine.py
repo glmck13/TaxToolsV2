@@ -1031,6 +1031,20 @@ def _insert_fitted_textbox(
     page.insert_textbox(rect, clean, fontsize=sizes[-1], fontname=fontname, color=color, align=align)
 
 
+def _extract_form_tag(slot_ctx: Dict[str, Any], bookmark_title: str) -> str:
+    for key in ("form", "form_tag", "checklist_form", "doc_type"):
+        val = str(slot_ctx.get(key) or "").strip()
+        if val:
+            return val
+    cleaned_title = re.sub(r"^\d+\.\s*", "", (bookmark_title or "").strip())
+    match = re.match(r"^([A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)\b", cleaned_title)
+    if match:
+        token = match.group(1)
+        if re.search(r"\d", token):
+            return token.upper()
+    return "-"
+
+
 def _build_cover_toc_pdf(
     client_name: str,
     qbo_id: str,
@@ -1047,6 +1061,18 @@ def _build_cover_toc_pdf(
     doc = fitz.open()
     pw, ph = 612.0, 792.0  # US Letter
     margin_x = 42.0
+    col_num_w = 26.0
+    col_form_w = 78.0
+    col_page_w = 64.0
+    x_num0 = margin_x + 4.0
+    x_num1 = x_num0 + col_num_w
+    x_form0 = x_num1 + 4.0
+    x_form1 = x_form0 + col_form_w
+    x_src0 = x_form1 + 6.0
+    x_src1 = pw - margin_x - col_page_w - 4.0
+    x_pg0 = pw - margin_x - col_page_w
+    x_pg1 = pw - margin_x - 4.0
+
     page = doc.new_page(width=pw, height=ph)
 
     header_rect = fitz.Rect(0, 0, pw, 86.0)
@@ -1117,7 +1143,7 @@ def _build_cover_toc_pdf(
         hs.commit()
         _insert_fitted_textbox(
             target_page,
-            fitz.Rect(margin_x + 6.0, top_y + 3.0, margin_x + 34.0, top_y + 19.0),
+            fitz.Rect(x_num0, top_y + 3.0, x_num1, top_y + 19.0),
             "#",
             fontname="hebo",
             color=(0.20, 0.25, 0.33),
@@ -1125,7 +1151,15 @@ def _build_cover_toc_pdf(
         )
         _insert_fitted_textbox(
             target_page,
-            fitz.Rect(margin_x + 36.0, top_y + 3.0, pw - margin_x - 68.0, top_y + 19.0),
+            fitz.Rect(x_form0, top_y + 3.0, x_form1, top_y + 19.0),
+            "Form",
+            fontname="hebo",
+            color=(0.20, 0.25, 0.33),
+            sizes=(8.5, 8.0),
+        )
+        _insert_fitted_textbox(
+            target_page,
+            fitz.Rect(x_src0, top_y + 3.0, x_src1, top_y + 19.0),
             "Source File / BU Note",
             fontname="hebo",
             color=(0.20, 0.25, 0.33),
@@ -1133,7 +1167,7 @@ def _build_cover_toc_pdf(
         )
         _insert_fitted_textbox(
             target_page,
-            fitz.Rect(pw - margin_x - 66.0, top_y + 3.0, pw - margin_x - 6.0, top_y + 19.0),
+            fitz.Rect(x_pg0, top_y + 3.0, x_pg1, top_y + 19.0),
             "Page",
             fontname="hebo",
             color=(0.20, 0.25, 0.33),
@@ -1145,6 +1179,7 @@ def _build_cover_toc_pdf(
     y = _draw_table_header(page, y)
 
     for idx, entry in enumerate(toc_entries, start=1):
+        form_tag = _truncate_text(str(entry.get("form") or "-"), 16)
         rel_path = str(entry.get("rel_path") or "")
         bu_note = str(entry.get("note") or "").strip()
         pg_num = int(entry.get("start_page") or 1)
@@ -1164,19 +1199,27 @@ def _build_cover_toc_pdf(
 
         _insert_fitted_textbox(
             page,
-            fitz.Rect(margin_x + 6.0, y + 3.0, margin_x + 34.0, y + 21.0),
+            fitz.Rect(x_num0, y + 3.0, x_num1, y + 21.0),
             str(idx),
             fontname="hebo",
             color=(0.73, 0.11, 0.11) if is_error else (0.12, 0.23, 0.37),
             sizes=(8.5, 8.0),
         )
+        _insert_fitted_textbox(
+            page,
+            fitz.Rect(x_form0, y + 3.0, x_form1, y + 21.0),
+            form_tag,
+            fontname="hebo",
+            color=(0.73, 0.11, 0.11) if is_error else (0.12, 0.23, 0.37),
+            sizes=(8.0, 7.4, 6.8),
+        )
         raw_sub = (f"[ERROR] {rel_path}" if is_error else f"Source: {rel_path}") + (
             f"  |  Note: {bu_note}" if bu_note else ""
         )
-        sub_line = _truncate_text(raw_sub, 108 if not bu_note else 195)
+        sub_line = _truncate_text(raw_sub, 92 if not bu_note else 175)
         _insert_fitted_textbox(
             page,
-            fitz.Rect(margin_x + 36.0, y + 3.0, pw - margin_x - 68.0, y + row_h - 2.0),
+            fitz.Rect(x_src0, y + 3.0, x_src1, y + row_h - 2.0),
             sub_line,
             fontname="hebo" if is_error else "helv",
             color=(0.73, 0.11, 0.11) if is_error else (0.15, 0.20, 0.28),
@@ -1185,7 +1228,7 @@ def _build_cover_toc_pdf(
         pg_label = f"p. {pg_num}" if pg_span == 1 else f"pp. {pg_num}-{pg_num + pg_span - 1}"
         _insert_fitted_textbox(
             page,
-            fitz.Rect(pw - margin_x - 66.0, y + 3.0, pw - margin_x - 6.0, y + 21.0),
+            fitz.Rect(x_pg0, y + 3.0, x_pg1, y + 21.0),
             pg_label,
             fontname="hebo",
             color=(0.15, 0.39, 0.92),
@@ -1277,6 +1320,7 @@ def compile_master_binder(
             recipe_actor = (r["updated_by"] or archived_by or "").strip()
 
             slot_ctx = ctx_map.get(item_key) or {}
+            form_tag = _extract_form_tag(slot_ctx, bookmark_title)
             exec_ctx = {
                 "client_name": client_name,
                 "tax_year": tax_year,
@@ -1305,6 +1349,7 @@ def compile_master_binder(
                 )
                 entry_meta = {
                     "title": bookmark_title,
+                    "form": form_tag,
                     "rel_path": resolved_rp,
                     "note": recipe_dict["banner"]["note"],
                     "page_count": len(frag_doc),
@@ -1319,6 +1364,7 @@ def compile_master_binder(
                 err_doc = _build_error_placeholder_pdf(bookmark_title, rel_path, str(exc))
                 entry_meta = {
                     "title": f"[ERROR] {bookmark_title}",
+                    "form": form_tag,
                     "rel_path": rel_path,
                     "note": str(exc),
                     "page_count": len(err_doc),
