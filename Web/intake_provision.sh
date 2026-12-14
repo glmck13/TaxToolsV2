@@ -165,12 +165,14 @@ TENANT_URL="https://tarrantadvisors.sharepoint.com"
 if [ "$SANDBOX" ]; then
 	COMPANY_SITE="${TENANT_URL}"
 	SHARE_SITE="${TENANT_URL}"
+	SHARE_MEMBERS_GROUP="Communication site Members"
 	EMAIL_FROM="dianna@tarrantadvisors.com"
 	NOTIFY="glmck13@gmail.com"
 	SP_LINKS_FILE="${DOCUMENT_ROOT}/etc/sp_links_sandbox.json"
 else
 	COMPANY_SITE="${TENANT_URL}/sites/Company"
 	SHARE_SITE="${TENANT_URL}/sites/TarrantAdvisorsShare"
+	SHARE_MEMBERS_GROUP="Tarrant Advisors Share Members"
 	EMAIL_FROM="dianna@tarrantadvisors.com"
 	NOTIFY="katie@tarrantadvisors.com,steve@tarrantadvisors.com,stephen@tarrantadvisors.com"
 	SP_LINKS_FILE="${DOCUMENT_ROOT}/etc/sp_links.json"
@@ -558,6 +560,16 @@ if [ -n "$QBO_CUSTOMER_ID" ] && [ "$QBO_CUSTOMER_ID" != "Unknown" ]; then
       '[$p, $c] | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique_by(ascii_downcase) | join(",")')
 
     if [ -n "$RECIPIENT_EMAILS" ]; then
+        if [ -n "$SHARE_FOLDER_ITEM_ID" ]; then
+            debug "Breaking inheritance (retaining site groups) on Item ID ${SHARE_FOLDER_ITEM_ID}..."
+            m365 spo listitem roleinheritance break \
+              --webUrl "${SHARE_SITE%/}" \
+              --listTitle "Documents" \
+              --listItemId "$SHARE_FOLDER_ITEM_ID" \
+              --force \
+              --output none || true
+        fi
+
         debug "Creating SharePoint sharing link on '$FOLDER_REL_PATH' for: $RECIPIENT_EMAILS"
         LINK_RAW=$(m365 spo folder sharinglink add \
           --webUrl "${SHARE_SITE%/}" \
@@ -570,6 +582,17 @@ if [ -n "$QBO_CUSTOMER_ID" ] && [ "$QBO_CUSTOMER_ID" != "Unknown" ]; then
         if echo "$LINK_RAW" | jq -e . >/dev/null 2>&1; then
             FOLDER_URL=$(echo "$LINK_RAW" | jq -r '(if type == "array" then .[0] else . end) | (.link.webUrl // .webUrl // .Url // empty)')
             FOLDER_LINK_ID=$(echo "$LINK_RAW" | jq -r '(if type == "array" then .[0] else . end) | (.id // empty)')
+
+            if [ -n "$SHARE_FOLDER_ITEM_ID" ]; then
+                debug "Ensuring '${SHARE_MEMBERS_GROUP:-Tarrant Advisors Share Members}' (Edit) on Item ID ${SHARE_FOLDER_ITEM_ID}..."
+                m365 spo listitem roleassignment add \
+                  --webUrl "${SHARE_SITE%/}" \
+                  --listTitle "Documents" \
+                  --listItemId "$SHARE_FOLDER_ITEM_ID" \
+                  --groupName "${SHARE_MEMBERS_GROUP:-Tarrant Advisors Share Members}" \
+                  --roleDefinitionName "Edit" \
+                  --output none || debug "WARNING: Failed to ensure '${SHARE_MEMBERS_GROUP:-Tarrant Advisors Share Members}' on Item ID ${SHARE_FOLDER_ITEM_ID}"
+            fi
         else
             debug "WARNING: m365 sharinglink add failed for '$FOLDER_REL_PATH': $LINK_RAW"
         fi
