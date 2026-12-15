@@ -264,33 +264,32 @@ if [ "$ACTION" = "deactivate" ]; then
           --targetUrl "$SHARE_DST" \
           --output none || true
 
-        # 3. REVOKE ALL GUEST SHARING LINKS ON MOVED SHARE FOLDER
+        # 3. REVOKE ALL SHARING LINKS ON MOVED SHARE FOLDER
         MOVED_SHARE_LIB_PATH="Shared Documents/!Inactive Clients/${QBOSP_CLIENT_NAME}"
         MOVED_SHARE_SERVER_REL=$(to_server_rel_path "$SHARE_SITE" "$MOVED_SHARE_LIB_PATH")
-        
-        debug "Querying list item ID for moved folder: '$MOVED_SHARE_SERVER_REL'..."
-        MOVED_ITEM_RESP=$(m365 request \
-          --url "${SHARE_SITE}/_api/web/getfolderbyserverrelativeurl('${MOVED_SHARE_SERVER_REL}')/ListItemAllFields" \
+
+        debug "Listing sharing links on moved folder: '$MOVED_SHARE_SERVER_REL'..."
+        LINKS_JSON=$(m365 spo folder sharinglink list \
+          --webUrl "${SHARE_SITE%/}" \
+          --folderUrl "$MOVED_SHARE_SERVER_REL" \
           -o json 2>&1 || echo "")
-        MOVED_ITEM_ID=$(echo "$MOVED_ITEM_RESP" | jq -r '.ID // .d.ID // empty' 2>/dev/null || echo "")
 
-        if [ -n "$MOVED_ITEM_ID" ]; then
-            debug "Revoking guest sharing links on moved folder (Item ID: $MOVED_ITEM_ID)..."
-            
-            UNSHARE_PAYLOAD=$(jq -n \
-              --arg url "${SHARE_SITE}/${MOVED_SHARE_LIB_PATH}" \
-              '{
-                url: $url
-              }')
-
-            m365 request \
-              --url "${SHARE_SITE}/_api/SP.Web.UnshareObject" \
-              --method POST \
-              --headers '{"accept":"application/json;odata=verbose","content-type":"application/json;odata=verbose"}' \
-              --body "$UNSHARE_PAYLOAD" \
-              --output none || debug "Note: Unshare call completed."
+        if echo "$LINKS_JSON" | jq -e . >/dev/null 2>&1; then
+            REMOVED_COUNT=0
+            while IFS= read -r LINK_ID; do
+                [ -n "$LINK_ID" ] || continue
+                debug "Removing sharing link '$LINK_ID' from '$MOVED_SHARE_SERVER_REL'..."
+                m365 spo folder sharinglink remove \
+                  --webUrl "${SHARE_SITE%/}" \
+                  --folderUrl "$MOVED_SHARE_SERVER_REL" \
+                  --id "$LINK_ID" \
+                  --force \
+                  --output none || true
+                REMOVED_COUNT=$((REMOVED_COUNT + 1))
+            done < <(echo "$LINKS_JSON" | jq -r '(if type == "array" then . else .value // [] end)[] | .id // empty')
+            debug "Removed $REMOVED_COUNT sharing link(s) from '$MOVED_SHARE_SERVER_REL'."
         else
-            debug "WARNING: Could not resolve List Item ID for '$MOVED_SHARE_SERVER_REL'."
+            debug "WARNING: Could not list sharing links for '$MOVED_SHARE_SERVER_REL': $LINKS_JSON"
         fi
 
         sed -i "/^${TARGET_QBO_ID}:/d" "$QBOSP_FILE"
@@ -616,17 +615,17 @@ fi
 # STEP 5: SEND NOTIFICATION EMAIL VIA RESEND API
 debug "Sending team notification email via Resend API..."
 
-EMAIL_BODY="<p><b>Submitted by:</b> ${RESPONDER}</p>\
+EMAIL_BODY="<p><b>Submitted by: </b>${RESPONDER}</p>\
 <h1>Client Added</h1>\
 <p>\
-<b>Name:</b> ${CLEAN_CLIENT_NAME}<br>\
-<b>Contact Name:</b> ${FRIENDLY_NAME}<br>\
-<b>Email address:</b> ${CLIENT_EMAIL}<br>\
-<b>Phone number:</b> ${CLIENT_PHONE}<br>\
-<b>Contact date:</b> ${CONTACT_DATE}<br>\
-<b>Entity Classification:</b> ${ENTITY_TYPE}<br>\
-<b>Delivery Format:</b> ${DELIVERY_FORMAT}<br>\
-<b>Notes:</b> ${NOTES}<br><br>\
+<b>Name: </b>${CLEAN_CLIENT_NAME}<br>\
+<b>Contact Name: </b>${FRIENDLY_NAME}<br>\
+<b>Email address: </b>${CLIENT_EMAIL}<br>\
+<b>Phone number: </b>${CLIENT_PHONE}<br>\
+<b>Contact date: </b>${CONTACT_DATE}<br>\
+<b>Entity Classification: </b>${ENTITY_TYPE}<br>\
+<b>Delivery Format: </b>${DELIVERY_FORMAT}<br>\
+<b>Notes: </b>${NOTES}<br><br>\
 <b>QBO ID:</b> ${QBO_CUSTOMER_ID}\
 </p>\
 <h1>To Do:</h1>\
