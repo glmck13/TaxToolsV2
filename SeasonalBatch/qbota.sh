@@ -1,11 +1,9 @@
 #!/bin/bash
 
-export HOME=/var/www/tarrantadvisors
-export PATH=.:$HOME/bin:$PATH
+export PATH=:$HOME/bin:$PATH
 
-TOKENFILE=/var/www/etc/qboTokens.conf
 qboRefresh.sh >/dev/null
-. $TOKENFILE
+. ${HOME}/etc/qboTokens.conf
 
 source /var/www/webenv/bin/activate
 
