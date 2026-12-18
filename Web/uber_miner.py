@@ -16,7 +16,7 @@ Modes of Operation:
        ./uber_miner.py --force-extract 15
 
 Skips any client whose `client_workflow.lifecycle_stage == 'Filed_Archived'` to preserve
-the locked Phase 3 historical workpaper artifact.
+the locked historical workpaper artifact.
 """
 
 import argparse
@@ -57,16 +57,9 @@ from uber_core import (
     get_default_tax_year,
     get_engaged_client,
     recompute_effective_reconciliation_stats,
+    update_client_log_url,
     utc_now_iso,
 )
-
-try:
-    from uber_core import HARD_BLOCKER_DOC_TYPES
-except ImportError:
-    HARD_BLOCKER_DOC_TYPES = {
-        "W2", "W-2", "1099-R", "1099-B", "1099-NEC", "1099-MISC",
-        "1099-K", "1099-G", "1099-INT", "1099-DIV", "SSA-1099", "K-1",
-    }
 
 try:
     from PIL import Image
@@ -83,8 +76,8 @@ pymupdf.TOOLS.mupdf_display_errors(False)
 # =============================================================================
 # CONSTANTS & FILTERS
 # =============================================================================
-EXTRACTION_VERSION = "v3"
-PROMPT_VERSION = "v3"
+EXTRACTION_VERSION = "v1"
+PROMPT_VERSION = "v1"
 MAX_WORKERS = 5
 MAX_FOLDER_SNIPPET_CHARS = 75_000
 MIN_NATIVE_PDF_CHARS = 150
@@ -215,31 +208,11 @@ SHEET_TOTAL_KEYWORDS = (
     "summary",
 )
 
-AUTO_PROMOTE_FORM_PATTERNS: List[Tuple[str, re.Pattern]] = [
-    ("W2", re.compile(r"\b(?:form\s*)?w-?2\b", re.IGNORECASE)),
-    ("SSA-1099", re.compile(r"\bssa-?1099\b", re.IGNORECASE)),
-    ("1099-INT", re.compile(r"\b1099-?int\b", re.IGNORECASE)),
-    ("1099-DIV", re.compile(r"\b1099-?div\b", re.IGNORECASE)),
-    ("1099-B", re.compile(r"\b1099-?b\b|consolidated\s+1099\b", re.IGNORECASE)),
-    ("1099-R", re.compile(r"\b1099-?r\b", re.IGNORECASE)),
-    ("1099-NEC", re.compile(r"\b1099-?nec\b", re.IGNORECASE)),
-    ("1099-MISC", re.compile(r"\b1099-?misc\b", re.IGNORECASE)),
-    ("1099-K", re.compile(r"\b1099-?k\b", re.IGNORECASE)),
-    ("1099-G", re.compile(r"\b1099-?g\b", re.IGNORECASE)),
-    ("1099-SA", re.compile(r"\b1099-?sa\b", re.IGNORECASE)),
-    ("1099-Q", re.compile(r"\b1099-?q\b", re.IGNORECASE)),
-    ("K-1", re.compile(r"\b(?:schedule\s*)?k-?1\b", re.IGNORECASE)),
-    ("1098-E", re.compile(r"\b1098-?e\b", re.IGNORECASE)),
-    ("1098-T", re.compile(r"\b1098-?t\b", re.IGNORECASE)),
-    ("1098", re.compile(r"\b(?:form\s*)?1098\b", re.IGNORECASE)),
-    ("1095-A", re.compile(r"\b1095-?a\b", re.IGNORECASE)),
-]
-
 DI_READ_COST_PER_PAGE = 0.0015
 
 
 # =============================================================================
-# PYDANTIC SCHEMAS FOR AZURE OPENAI STRUCTURED OUTPUTS (PHASE 1 + PHASE 2)
+# PYDANTIC SCHEMAS FOR AZURE OPENAI STRUCTURED OUTPUTS
 # =============================================================================
 class MinedNugget(BaseModel):
     label: str = Field(
@@ -359,16 +332,10 @@ class MinerStateStore:
                 (qbo_id, tax_year, rel_path, EXTRACTION_VERSION, file_size, mtime_ts),
             ).fetchone()
         if row:
-            pages = int(row["di_pages_billed"])
-            cost = (
-                float(row["di_cost_usd"])
-                if row["di_cost_usd"] is not None
-                else pages * DI_READ_COST_PER_PAGE
-            )
             return (
                 json.loads(row["artifacts_json"]),
-                pages,
-                cost,
+                int(row["di_pages_billed"]),
+                float(row["di_cost_usd"]),
                 row["sp_unique_id"],
                 row["sp_drive_item_id"],
             )
@@ -388,13 +355,11 @@ class MinerStateStore:
                 (tax_year, EXTRACTION_VERSION, sha256),
             ).fetchone()
         if row:
-            pages = int(row["di_pages_billed"])
-            cost = (
-                float(row["di_cost_usd"])
-                if row["di_cost_usd"] is not None
-                else pages * DI_READ_COST_PER_PAGE
+            return (
+                json.loads(row["artifacts_json"]),
+                int(row["di_pages_billed"]),
+                float(row["di_cost_usd"]),
             )
-            return json.loads(row["artifacts_json"]), pages, cost
         return None
 
     def update_sp_ids_only(
@@ -506,8 +471,10 @@ class MinerStateStore:
         state_hash: str,
         recon_dict: dict,
         last_client_upload_at: Optional[str],
+        ran_openai: bool = False,
     ) -> str:
         now_iso = utc_now_iso()
+        openai_scan_ts = now_iso if ran_openai else None
         slots = recon_dict.get("checklist_results") or []
         extras = recon_dict.get("extra_or_unmatched_uploads") or []
         total_cnt = len(slots)
@@ -520,7 +487,7 @@ class MinerStateStore:
         )
         completion_pct = round((matched_cnt / total_cnt) * 100.0, 2) if total_cnt > 0 else 100.0
         readiness_tier, blocker_count = evaluate_readiness(
-            slots, extras, checklist_source=recon_dict.get("checklist_source") or ""
+            slots, extras, checklist_source=recon_dict["checklist_source"]
         )
 
         with self.lock, self.conn:
@@ -530,8 +497,8 @@ class MinerStateStore:
                     (qbo_id, tax_year, state_hash,
                      readiness_tier, blocker_count, matched_count, partial_count,
                      missing_count, total_slots, extra_uploads_count, completion_pct,
-                     reconciliation_json, last_client_upload_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     reconciliation_json, last_client_upload_at, last_openai_scan_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(qbo_id, tax_year) DO UPDATE SET
                     state_hash = excluded.state_hash,
                     readiness_tier = excluded.readiness_tier,
@@ -544,6 +511,7 @@ class MinerStateStore:
                     completion_pct = excluded.completion_pct,
                     reconciliation_json = excluded.reconciliation_json,
                     last_client_upload_at = excluded.last_client_upload_at,
+                    last_openai_scan_at = COALESCE(excluded.last_openai_scan_at, client_reconciliations.last_openai_scan_at),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -560,6 +528,7 @@ class MinerStateStore:
                     completion_pct,
                     json.dumps(recon_dict),
                     last_client_upload_at,
+                    openai_scan_ts,
                     now_iso,
                 ),
             )
@@ -578,6 +547,14 @@ class MinerStateStore:
                     (now_iso, qbo_id, tax_year),
                 )
         return readiness_tier
+
+    def set_client_log_url(
+        self, qbo_id: str, tax_year: str, client_log_url: Optional[str]
+    ) -> None:
+        if client_log_url is None:
+            return
+        with self.lock, self.conn:
+            update_client_log_url(self.conn, qbo_id, tax_year, client_log_url)
 
     def clear_workflow_flags(
         self, qbo_id: str, tax_year: str, clear_pa: bool = False, error_msg: Optional[str] = None
@@ -660,10 +637,11 @@ def load_client_checklist(
     with open(checklist_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    checklist_source = str(data.get("checklist_source") or "proconnect").strip().lower()
+    checklist_source = str(data.get("checklist_source", "proconnect") or "").strip().lower()
     if checklist_source not in {"proconnect", "synthetic"}:
         raise ValueError(
-            f"Invalid checklist_source {checklist_source!r} in '{checklist_path}'."
+            f"Missing or invalid checklist_source {checklist_source!r} in '{checklist_path}' "
+            f"(expected 'proconnect' or 'synthetic')."
         )
     entity_type = str(data.get("entity_type") or "").strip().lower()
 
@@ -741,10 +719,6 @@ def get_subdir_prune_reason(dirname: str, target_year: str) -> Optional[str]:
         if years_in_name and str(target_year).strip() not in years_in_name:
             return f"different tax year ({', '.join(sorted(years_in_name))})"
     return None
-
-
-def should_prune_subdir(dirname: str, target_year: str) -> bool:
-    return get_subdir_prune_reason(dirname, target_year) is not None
 
 
 def discover_client_files(
@@ -1503,7 +1477,7 @@ def _run_di_read(
     poller = di_client.begin_analyze_document(**kwargs)
     result = poller.result()
 
-    op_loc = (poller.details or {}).get("operation_location", "") if hasattr(poller, "details") else ""
+    op_loc = (poller.details or {}).get("operation_location", "")
     id_match = re.search(r"/analyzeResults/([^/?]+)", op_loc)
     if id_match:
         try:
@@ -2077,7 +2051,7 @@ def estimate_openai_cost(
     elif "5.4" in name:
         in_rate, cached_rate, out_rate = 0.00250, 0.00025, 0.01500
     else:
-        in_rate, cached_rate, out_rate = 0.00250, 0.00125, 0.01000
+        return 0.0
 
     uncached_in = max(0, prompt_tokens - cached_prompt_tokens)
     return (
@@ -2249,33 +2223,6 @@ def _promote_standalone_matches(
     return promoted
 
 
-def _detect_core_tax_form_type(extra: dict) -> Optional[str]:
-    """
-    Returns the canonical form type (e.g. 'W2', '1099-INT', 'K-1', '1098') if an
-    unmatched Tax_Supporting upload has no warning/blocker flag and matches a core
-    tax document eligible for automatic upload-driven checklist slot promotion.
-    """
-    if (extra.get("preparer_bucket") or "").strip() != "Tax_Supporting":
-        return None
-    if extra.get("flag"):
-        return None
-
-    parts = [
-        str(extra.get("detected_summary") or ""),
-        str(extra.get("suggested_filename") or ""),
-        str(extra.get("file_path") or ""),
-    ]
-    for ng in extra.get("mined_nuggets") or []:
-        if isinstance(ng, dict):
-            parts.append(f"{ng.get('label', '')}: {ng.get('value', '')}")
-
-    haystack = " | ".join(parts)
-    for canonical_type, pattern in AUTO_PROMOTE_FORM_PATTERNS:
-        if pattern.search(haystack):
-            return canonical_type
-    return None
-
-
 def validate_and_normalize_reconciliation(
     recon_dict: dict,
     checklist_items: List[dict],
@@ -2289,8 +2236,6 @@ def validate_and_normalize_reconciliation(
         for multi-form "shoebox" PDFs
       - Preserves `mined_nuggets`, `blocker_severity`, and `preparer_bucket`
       - Guarantees 100% file accounting across `checklist_results` and `extra_or_unmatched_uploads`
-      - Auto-promotes unmatched core tax forms (`W-2`, `1099-*`, `K-1`, `1098`, etc.) into
-        `Matched` checklist slots (`origin='auto_promoted'`) with accurate `blocker_severity`
     """
     raw_slots = recon_dict.get("checklist_results") or []
     by_index: Dict[int, dict] = {}
@@ -2325,7 +2270,6 @@ def validate_and_normalize_reconciliation(
                     "suggested_filename": None,
                     "mined_nuggets": [],
                     "notes": "No matching document found.",
-                    "origin": "organizer",
                 }
             )
             continue
@@ -2335,7 +2279,6 @@ def validate_and_normalize_reconciliation(
         slot["expected_doc_type"] = item["sourceDocumentType"]
         slot["checklist_text"] = item["text"]
         slot["blocker_severity"] = slot.get("blocker_severity") or "Soft_Deduction"
-        slot["origin"] = "organizer"
 
         matched_refs: List[dict] = []
         seen_slot_refs = set()
@@ -2453,8 +2396,6 @@ def validate_and_normalize_reconciliation(
             assigned_whole_paths.add(sup_obj["rel_path"])
             assigned_page_keys.add((sup_obj["rel_path"], None))
 
-        slot.pop("matched_file_index", None)
-        slot.pop("matched_page", None)
         slot.pop("superseded_file_indices", None)
         normalized_slots.append(slot)
 
@@ -2564,38 +2505,6 @@ def validate_and_normalize_reconciliation(
             }
         )
 
-    # Automatic Upload-Driven Promotion: elevate unmatched core tax forms into Matched slots
-    remaining_extras = []
-    for ex in deduped_extras:
-        detected_form = _detect_core_tax_form_type(ex)
-        if detected_form is not None:
-            summary_label = (ex.get("detected_summary") or Path(ex["file_path"]).name).strip()
-            severity = "Hard_Blocker" if detected_form in HARD_BLOCKER_DOC_TYPES else "Soft_Deduction"
-            normalized_slots.append(
-                {
-                    "slot_index": len(normalized_slots),
-                    "expected_doc_type": detected_form,
-                    "checklist_text": f"{summary_label} (Auto-Detected Upload)",
-                    "status": "Matched",
-                    "blocker_severity": severity,
-                    "matched_files": [
-                        {
-                            "rel_path": ex["file_path"],
-                            "page": ex.get("page"),
-                            "sp_unique_id": ex.get("sp_unique_id"),
-                        }
-                    ],
-                    "superseded_files": [],
-                    "suggested_filename": ex.get("suggested_filename"),
-                    "mined_nuggets": list(ex.get("mined_nuggets") or []),
-                    "notes": f"Automatically promoted from uploaded {detected_form} document.",
-                    "origin": "auto_promoted",
-                }
-            )
-        else:
-            remaining_extras.append(ex)
-    deduped_extras = remaining_extras
-
     _deduplicate_suggested_filenames(normalized_slots, deduped_extras)
 
     matched_cnt = sum(1 for s in normalized_slots if s["status"] == "Matched")
@@ -2623,27 +2532,19 @@ def _parse_with_backoff(
     max_completion_tokens: int = OPENAI_MAX_COMPLETION_TOKENS,
     max_retries: int = OPENAI_MAX_RETRIES,
 ):
-    dep_lower = deployment_name.lower()
-    is_reasoning_model = any(k in dep_lower for k in ("gpt-5", "gpt-6"))
     reasoning_effort = os.environ.get("AZURE_OPENAI_REASONING_EFFORT", "low").strip().lower()
     token_budget = max_completion_tokens
 
     for attempt in range(max_retries):
         try:
-            kwargs = {
-                "model": deployment_name,
-                "messages": messages,
-                "response_format": ClientReconciliationResult,
-                "timeout": 180.0,
-            }
-            if is_reasoning_model:
-                kwargs["max_completion_tokens"] = token_budget
-                kwargs["reasoning_effort"] = reasoning_effort
-            else:
-                kwargs["max_tokens"] = token_budget
-                kwargs["temperature"] = 0.0
-
-            return oa_client.beta.chat.completions.parse(**kwargs)
+            return oa_client.beta.chat.completions.parse(
+                model=deployment_name,
+                messages=messages,
+                response_format=ClientReconciliationResult,
+                max_completion_tokens=token_budget,
+                reasoning_effort=reasoning_effort,
+                timeout=180.0,
+            )
         except LengthFinishReasonError:
             if token_budget < 32768:
                 token_budget = 32768
@@ -2982,6 +2883,25 @@ def process_single_client(
     sp_folder = engaged["sp_folder"]
     client_name = engaged["client_name"]
 
+    if graph_resolver.is_configured:
+        try:
+            client_log_url = graph_resolver.get_folder_client_log_url(sp_folder)
+        except Exception as e:
+            sys.stderr.write(
+                f"  [WARN] Graph ClientLog lookup failed for '{sp_folder}': {e}\n"
+            )
+        else:
+            if client_log_url is not None:
+                try:
+                    store.set_client_log_url(qbo_id, tax_year, client_log_url)
+                except Exception as e:
+                    sys.stderr.write(
+                        f"  [WARN] Failed to save ClientLog URL for QBO {qbo_id}: {e}\n"
+                    )
+                else:
+                    log_state = "URL synced" if client_log_url else "blank"
+                    print(f"  ClientLog: {log_state}")
+
     try:
         checklist = load_client_checklist(doc_root, qbo_id, client_name=client_name)
         client_name = checklist["client_name"] or client_name
@@ -3064,6 +2984,7 @@ def process_single_client(
     )
 
     recon_dict = None
+    ran_openai = False
     p_tokens = 0
     c_tokens = 0
     cached_p_tokens = 0
@@ -3095,14 +3016,15 @@ def process_single_client(
                     checklist=checklist,
                     sanitized_uploads=sanitized_artifacts,
                 )
+                ran_openai = True
             except Exception as e:
                 err_msg = f"OpenAI reconciliation failed: {e}"
                 print(f"  [ERROR] {err_msg}")
                 store.clear_workflow_flags(qbo_id, tax_year, clear_pa=is_pa_sweep, error_msg=err_msg)
                 return
 
-    recon_dict["checklist_source"] = checklist.get("checklist_source", "proconnect")
-    recon_dict["entity_type"] = checklist.get("entity_type", "")
+    recon_dict["checklist_source"] = checklist["checklist_source"]
+    recon_dict["entity_type"] = checklist["entity_type"]
 
     readiness_tier = store.upsert_reconciliation(
         qbo_id=qbo_id,
@@ -3110,6 +3032,7 @@ def process_single_client(
         state_hash=state_hash,
         recon_dict=recon_dict,
         last_client_upload_at=last_upload_iso,
+        ran_openai=ran_openai,
     )
     store.clear_workflow_flags(qbo_id, tax_year, clear_pa=is_pa_sweep, error_msg=None)
 

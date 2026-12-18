@@ -11,7 +11,7 @@ Actions:
   3. Renders a self-contained static HTML workpaper binder (`_TA_Workpaper_Summary_<YYYY>.html`)
      embedding `$DOCUMENT_ROOT/css/uber.css` inline, all checklist slots,
      matched SharePoint deep links, mined nuggets, categorized extra uploads,
-     preparer verification checkmarks/notes/timestamps, and a link to the BU Detail PDF.
+     TA dispositions/notes/timestamps, and a link to the BU Detail PDF.
   4. Uploads the HTML artifact directly to SharePoint via Microsoft Graph API
      (`SP_DRIVE_ID` + `M365_GRAPH_TOKEN`), capturing immutable `listItemUniqueId`s.
   5. Locks `client_workflow.lifecycle_stage = 'Filed_Archived'` and clears pending queue flags.
@@ -37,8 +37,8 @@ from uber_core import (
     send_json,
     utc_now_iso,
 )
-from uber_recipe_engine import compile_master_binder
-from uberapp_client import build_merged_client_payload
+from uber_bu_engine import compile_master_binder
+from uber_api_client import build_merged_client_payload
 
 GRAPH_SIMPLE_UPLOAD_MAX_BYTES = 3_800_000
 
@@ -74,6 +74,20 @@ def _render_file_links_html(files: List[dict], is_superseded: bool = False) -> s
         else:
             parts.append(f'<span class="{cls}">{_esc(label)}</span>')
     return "<br>".join(parts)
+
+
+def _ta_disposition_badge(ann: dict) -> str:
+    ta_disp = ann.get("ta_disposition") or "Needs Review"
+    cls = {
+        "Include": "badge-ready",
+        "Waived / N/A": "badge-startable",
+        "Missing / Partial": "badge-blocked",
+        "Ignore": "badge-muted",
+    }.get(ta_disp, "badge-pending")
+    updated_by = (ann.get("updated_by") or "").strip()
+    suffix = f" ({_esc(updated_by)})" if (updated_by and ta_disp != "Needs Review") else ""
+    bu_flag = ' <span class="badge badge-ready">BU</span>' if ann.get("bu_included") else ""
+    return f'<span class="badge {cls}">{_esc(ta_disp)}{suffix}</span>{bu_flag}'
 
 
 def render_archival_workpaper_html(
@@ -117,25 +131,22 @@ def render_archival_workpaper_html(
     slot_rows = []
     for s in slots:
         ann = s.get("annotation") or {}
-        verified_badge = (
-            f'<span class="badge badge-ready">✓ Verified ({_esc(ann.get("updated_by") or "")})</span>'
-            if ann.get("is_verified")
-            else '<span class="badge badge-muted">Unverified</span>'
-        )
+        ta_badge = _ta_disposition_badge(ann)
         eff_status = s.get("effective_status") or s.get("ai_status") or "Missing"
         status_cls = {
             "Matched": "badge-ready",
             "Waived_NA": "badge-startable",
             "Partial": "badge-startable",
+            "Ignore": "badge-muted",
         }.get(eff_status, "badge-blocked")
 
         note_parts = []
         if s.get("notes"):
             note_parts.append(f'<div><strong>AI Note:</strong> {_esc(s["notes"])}</div>')
-        if ann.get("preparer_note"):
+        if ann.get("ta_note"):
             note_parts.append(
-                f'<div class="prep-note-box"><strong>Preparer Note ({_esc(ann.get("updated_by") or "")}):</strong> '
-                f'{_esc(ann["preparer_note"])}</div>'
+                f'<div class="prep-note-box"><strong>TA Note ({_esc(ann.get("updated_by") or "")}):</strong> '
+                f'{_esc(ann["ta_note"])}</div>'
             )
         if s.get("superseded_files"):
             note_parts.append(
@@ -155,7 +166,7 @@ def render_archival_workpaper_html(
               <td><span class="badge {status_cls}">{_esc(eff_status)}</span></td>
               <td>{_render_file_links_html(s.get("matched_files") or [])}</td>
               <td>{"".join(note_parts) or '<span class="muted">—</span>'}</td>
-              <td>{verified_badge}</td>
+              <td>{ta_badge}</td>
             </tr>
             """
         )
@@ -170,19 +181,15 @@ def render_archival_workpaper_html(
             if url
             else _esc(fp)
         )
-        verified_badge = (
-            f'<span class="badge badge-ready">✓ ({_esc(ann.get("updated_by") or "")})</span>'
-            if ann.get("is_verified")
-            else '<span class="badge badge-muted">—</span>'
-        )
+        ta_badge = _ta_disposition_badge(ann)
         flag_html = (
             f' <span class="badge badge-blocked">{_esc(ex["flag"])}</span>'
             if ex.get("flag")
             else ""
         )
         note_html = (
-            f'<div class="prep-note-box"><strong>Preparer Note:</strong> {_esc(ann["preparer_note"])}</div>'
-            if ann.get("preparer_note")
+            f'<div class="prep-note-box"><strong>TA Note:</strong> {_esc(ann["ta_note"])}</div>'
+            if ann.get("ta_note")
             else ""
         )
         extra_rows.append(
@@ -195,7 +202,7 @@ def render_archival_workpaper_html(
                 {_render_nuggets_html(ex.get("mined_nuggets") or [])}
                 {note_html}
               </td>
-              <td>{verified_badge}</td>
+              <td>{ta_badge}</td>
             </tr>
             """
         )
@@ -242,7 +249,7 @@ body {{ background: #ffffff; padding: 24px; }}
           <th>Final Status</th>
           <th>Matched Source Document(s)</th>
           <th>Notes &amp; Audit Trail</th>
-          <th>Sign-Off</th>
+          <th>TA Disposition</th>
         </tr>
       </thead>
       <tbody>
@@ -258,8 +265,8 @@ body {{ background: #ffffff; padding: 24px; }}
         <tr>
           <th>Category</th>
           <th>SharePoint File</th>
-          <th>Summary, Nuggets &amp; Preparer Notes</th>
-          <th>Reviewed</th>
+          <th>Summary, Nuggets &amp; TA Notes</th>
+          <th>TA Disposition</th>
         </tr>
       </thead>
       <tbody>

@@ -11,8 +11,7 @@ Request JSON Body (action="upsert", default):
     "item_key": "slot:0",                      // 'slot:<idx>' or 'extra:<rel_path>[#p<page>]'
     "rel_path": "2026/W2_DHS.pdf",
     "actor": "JAD",                            // required preparer initials/name
-    "bookmark_title": "1. W-2 — DHS",          // optional; preserves existing or defaults from filename
-    "sort_order": 10,                          // optional int; defaults from slot index on insert
+    "bookmark_title": "1. W-2 - DHS",          // optional; preserves existing or defaults from filename
     "is_included": 1,                          // optional 0 or 1 (default: 1)
     "source_sha256": "...",                    // optional; hydrated from file_extractions if omitted
     "source_sp_unique_id": "...",              // optional; hydrated from file_extractions if omitted
@@ -38,7 +37,6 @@ Behavior:
 """
 
 import json
-import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -53,33 +51,13 @@ from uber_core import (
     send_json,
     utc_now_iso,
 )
-from uber_recipe_engine import (
+from uber_bu_engine import (
     RecipeExecutionError,
     normalize_recipe_dict,
 )
 
 
-def _compute_default_sort_order(
-    conn: sqlite3.Connection,
-    qbo_id: str,
-    tax_year: str,
-    item_key: str,
-) -> int:
-    if item_key.startswith("slot:"):
-        try:
-            slot_idx = int(item_key.split(":", 1)[1])
-            return max(0, (slot_idx + 1) * 10)
-        except ValueError:
-            pass
-    row = conn.execute(
-        "SELECT COALESCE(MAX(sort_order), 990) AS max_so FROM bu_recipes WHERE qbo_id = ? AND tax_year = ?",
-        (qbo_id, tax_year),
-    ).fetchone()
-    max_so = int(row["max_so"]) if row and row["max_so"] is not None else 990
-    return max(1000, max_so + 10)
-
-
-def _fetch_included_count(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> int:
+def _fetch_included_count(conn, qbo_id: str, tax_year: str) -> int:
     row = conn.execute(
         """
         SELECT COUNT(*) AS cnt
@@ -193,7 +171,7 @@ def main() -> None:
         assert normalized_recipe is not None
         existing = conn.execute(
             """
-            SELECT source_sha256, source_sp_unique_id, sort_order, is_included, bookmark_title
+            SELECT source_sha256, source_sp_unique_id, is_included, bookmark_title
             FROM bu_recipes
             WHERE qbo_id = ? AND tax_year = ? AND item_key = ? AND rel_path = ?
             """,
@@ -222,17 +200,6 @@ def main() -> None:
             or (hint_uid or None)
             or (existing["source_sp_unique_id"] if existing else None)
         )
-
-        if "sort_order" in payload and payload["sort_order"] is not None:
-            try:
-                final_sort_order = int(payload["sort_order"])
-            except (TypeError, ValueError):
-                send_error("'sort_order' must be an integer.", status_code=400)
-                return
-        elif existing is not None:
-            final_sort_order = int(existing["sort_order"])
-        else:
-            final_sort_order = _compute_default_sort_order(conn, qbo_id, tax_year, item_key)
 
         if "is_included" in payload and payload["is_included"] is not None:
             raw_inc = payload["is_included"]
@@ -263,14 +230,13 @@ def main() -> None:
                 INSERT INTO bu_recipes (
                     qbo_id, tax_year, item_key, rel_path,
                     source_sha256, source_sp_unique_id,
-                    sort_order, is_included, bookmark_title,
+                    is_included, bookmark_title,
                     recipe_json, updated_by, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(qbo_id, tax_year, item_key, rel_path) DO UPDATE SET
                     source_sha256 = excluded.source_sha256,
                     source_sp_unique_id = excluded.source_sp_unique_id,
-                    sort_order = excluded.sort_order,
                     is_included = excluded.is_included,
                     bookmark_title = excluded.bookmark_title,
                     recipe_json = excluded.recipe_json,
@@ -284,7 +250,6 @@ def main() -> None:
                     rel_path,
                     final_sha,
                     final_uid,
-                    final_sort_order,
                     final_included,
                     final_title,
                     recipe_json_str,
@@ -306,7 +271,6 @@ def main() -> None:
                     "rel_path": rel_path,
                     "source_sha256": final_sha,
                     "source_sp_unique_id": final_uid,
-                    "sort_order": final_sort_order,
                     "is_included": final_included,
                     "bookmark_title": final_title,
                     "recipe": normalized_recipe,

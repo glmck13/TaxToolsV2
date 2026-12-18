@@ -305,11 +305,34 @@ textarea:focus {
 }
 
 /* Mined Nuggets */
+.nuggets-details {
+  margin-top: 4px;
+}
+
+.nuggets-summary {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--brand-blue);
+  cursor: pointer;
+  user-select: none;
+  padding: 1px 0;
+}
+
+.nuggets-summary:hover {
+  text-decoration: underline;
+}
+
+.nuggets-details[open] .nuggets-summary {
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
 .nuggets-row {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
-  margin-top: 6px;
+  margin-top: 4px;
 }
 
 .nugget-pill {
@@ -394,8 +417,76 @@ textarea:focus {
   background: #f8faff;
 }
 
-.data-table tr.row-verified {
-  background: #f9fefb;
+/* Merged Workpaper Table Inline Controls & Suggested Filename */
+.cell-select {
+  font-size: 12px;
+  padding: 4px 6px;
+  width: 100%;
+  max-width: 155px;
+}
+
+.cell-select-compact {
+  font-size: 12px;
+  padding: 3px 6px;
+  width: auto;
+  min-width: 58px;
+}
+
+.cell-input {
+  font-size: 12px;
+  padding: 4px 8px;
+  width: 100%;
+}
+
+.suggested-name-row {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.suggested-name-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: var(--text-main);
+  word-break: break-word;
+}
+
+.btn-rename-sp {
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  border-radius: 4px;
+}
+
+.alias-cell-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.alias-cell-row .doc-link {
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.alias-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.alias-actions .btn-xs {
+  margin-left: 0;
 }
 
 /* Document Deep Links & Notes */
@@ -563,7 +654,8 @@ textarea:focus {
   .topbar,
   .no-print,
   #rosterPagination,
-  .sort-indicator {
+  .sort-indicator,
+  .btn-rename-sp {
     display: none !important;
   }
   body {
@@ -643,7 +735,7 @@ textarea:focus {
 
 .bu-workspace-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, 1fr) 380px;
   flex: 1;
   min-height: 0;
 }
@@ -756,6 +848,64 @@ textarea:focus {
   display: flex;
   align-items: center;
   gap: 5px;
+}
+
+/* Master Binder TOC Ordering List */
+.binder-order-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 52vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.binder-order-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #ffffff;
+  border: 1px solid var(--border-light);
+  border-radius: 6px;
+}
+
+.binder-order-idx {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--brand-navy);
+  min-width: 22px;
+}
+
+.binder-order-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.binder-order-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.binder-order-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.binder-order-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .bu-workspace-footer {

@@ -4,18 +4,20 @@ Stateless Live Full-Binder Dry-Run Preview Endpoint for Backup Detail (BU).
 Methods:  GET, POST
 
 Query / JSON Body Parameters:
-  - qbo_id:   Required QBO client ID (e.g. "272")
-  - tax_year: Optional tax year (defaults to get_default_tax_year())
-  - actor:    Optional preparer initials (defaults to "Preview")
+  - qbo_id:        Required QBO client ID (e.g. "272")
+  - tax_year:      Optional tax year (defaults to get_default_tax_year())
+  - actor:         Optional preparer initials (defaults to "Preview")
+  - ordered_items: Optional draft list of {"item_key", "rel_path"} (POST preview)
+  - binder_note:   Optional draft TOC/binder note string (POST preview)
 
 Behavior:
   1. Validates `qbo_id` and `tax_year` against enrolled clients (zero writes to
      SQLite or SharePoint; does not archive or lock the return).
   2. Hydrates `slot_context_by_key` from `client_reconciliations` when available.
   3. Compiles all `is_included = 1` recipes for `(qbo_id, tax_year)` via
-     `compile_master_binder()` in memory.
-  4. Streams raw `application/pdf` bytes inline with `X-BU-Recipe-Count` and
-     `X-BU-Total-Pages` headers.
+     `compile_master_binder()` in memory (applying optional draft order/note).
+  4. Streams raw `application/pdf` bytes inline with `X-BU-Recipe-Count`,
+     `X-BU-Total-Pages`, and `X-BU-Binder-Note-Present` headers.
 """
 
 import json
@@ -23,7 +25,7 @@ import os
 import re
 import sqlite3
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs
 
 from uber_core import (
@@ -35,7 +37,7 @@ from uber_core import (
     sanitize_actor,
     send_error,
 )
-from uber_recipe_engine import compile_master_binder
+from uber_bu_engine import compile_master_binder
 
 
 def _safe_header_filename(raw_name: str) -> str:
@@ -84,6 +86,7 @@ def _send_binder_pdf(
     filename: str,
     recipe_count: int,
     total_pages: int,
+    binder_note_present: bool,
 ) -> None:
     safe_name = _safe_header_filename(filename)
     sys.stdout.flush()
@@ -95,6 +98,7 @@ def _send_binder_pdf(
         f'Content-Disposition: inline; filename="{safe_name}"',
         f"X-BU-Recipe-Count: {recipe_count}",
         f"X-BU-Total-Pages: {total_pages}",
+        f"X-BU-Binder-Note-Present: {'1' if binder_note_present else '0'}",
         "Cache-Control: no-store",
         "",
         "",
@@ -122,6 +126,16 @@ def main() -> None:
     tax_year = str(params.get("tax_year") or get_default_tax_year()).strip()
     actor = sanitize_actor(params.get("actor")) or "Preview"
 
+    raw_ordered = params.get("ordered_items")
+    draft_ordered_items: Optional[List[Dict[str, Any]]] = (
+        raw_ordered if isinstance(raw_ordered, list) else None
+    )
+
+    raw_note = params.get("binder_note")
+    draft_binder_note: Optional[str] = (
+        str(raw_note) if isinstance(raw_note, str) else None
+    )
+
     conn = connect_db()
     try:
         engaged = get_engaged_client(conn, qbo_id, tax_year)
@@ -148,6 +162,8 @@ def main() -> None:
             archived_by=actor,
             slot_context_by_key=slot_ctx_map,
             strict=False,
+            draft_ordered_items=draft_ordered_items,
+            draft_binder_note=draft_binder_note,
         )
     finally:
         conn.close()
@@ -161,11 +177,13 @@ def main() -> None:
 
     safe_client = re.sub(r"[^A-Za-z0-9._-]+", "_", client_name).strip("_") or f"QBO_{qbo_id}"
     filename = f"BU_Binder_{safe_client}_{tax_year}.pdf"
+    binder_note_present = bool((meta.get("binder_note") or "").strip())
     _send_binder_pdf(
         pdf_bytes=pdf_bytes,
         filename=filename,
         recipe_count=int(meta.get("recipe_count") or 0),
         total_pages=int(meta.get("total_pages") or 0),
+        binder_note_present=binder_note_present,
     )
 
 

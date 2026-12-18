@@ -2,18 +2,18 @@
 """
 Shared core module for Tax Workpaper Portal (internal prefix: uber_).
 Imported by the engagement importer (uber_ingest_engagements.py),
-the background mining daemon (uber_miner.py), and Apache CGI endpoints (uberapp_*.py).
+the background mining daemon (uber_miner.py), and Apache CGI endpoints (uber_api_*.py).
 
 Provides:
   - Thread/process-safe SQLite connection manager (WAL mode + busy_timeout + FK enforcement)
-  - Clean-slate DDL initializer rooted on `engaged_clients` (including `bu_recipes`)
+  - Clean-slate DDL initializer rooted on `engaged_clients` (including `bu_recipes` & `bu_binder_recipes`)
   - Fail-fast QBO -> SharePoint folder mapping loader
   - Microsoft Graph batch resolver for immutable SharePoint listItemUniqueId URLs
   - Deterministic Readiness Tier calculator (Ready, Prep_Startable, Blocked)
   - Standardized CGI JSON & HTTP response helpers
 """
 
-import uber_env
+import uber_config
 import csv
 import datetime
 import json
@@ -41,13 +41,12 @@ VALID_READINESS_TIERS = {
     "Ready",
 }
 
-VALID_MANUAL_STATUSES = {
-    "Matched",
-    "Partial",
-    "Missing",
-    "Wrong_Tax_Year",
-    "Encrypted_Unreadable",
-    "Waived_NA",
+VALID_TA_DISPOSITIONS = {
+    "Needs Review",
+    "Include",
+    "Missing / Partial",
+    "Waived / N/A",
+    "Ignore",
 }
 
 VALID_SOURCE_TYPES = {
@@ -60,8 +59,6 @@ VALID_CHECKLIST_SOURCES = {
     "synthetic",
     "none",
 }
-
-PROMOTED_EXTRA_STATUS = "Matched"
 
 ITEM_KEY_PATTERN = re.compile(r"^(?:slot:\d+|extra:.+)$")
 
@@ -95,7 +92,7 @@ def is_valid_item_key(item_key: Optional[str]) -> bool:
 
 
 def build_extra_item_key(file_path: str, page: Optional[int] = None) -> str:
-    """Canonical `preparer_annotations.item_key` builder for extra/promoted uploads."""
+    """Canonical `preparer_annotations.item_key` builder for extra uploads."""
     if isinstance(page, int) and not isinstance(page, bool) and page > 0:
         return f"extra:{file_path}#p{page}"
     return f"extra:{file_path}"
@@ -106,28 +103,6 @@ def normalize_extra_page(raw_page: Any) -> Optional[int]:
     if isinstance(raw_page, int) and not isinstance(raw_page, bool) and raw_page > 0:
         return raw_page
     return None
-
-
-def resolve_slot_promotion_info(
-    slot: Dict[str, Any],
-    default_origin: str = "proconnect",
-) -> Tuple[str, Optional[str], Optional[int]]:
-    """
-    Returns `(origin, promoted_from_path, promoted_page)` for a reconciliation slot.
-    """
-    origin = str(slot.get("origin") or default_origin).strip() or default_origin
-    matched_raw = slot.get("matched_files") or []
-    first_matched = matched_raw[0] if matched_raw and isinstance(matched_raw[0], dict) else None
-
-    promoted_path = slot.get("promoted_from_path")
-    if not promoted_path and origin.lower() == "auto_promoted" and first_matched:
-        promoted_path = first_matched.get("rel_path")
-
-    promoted_page = normalize_extra_page(first_matched.get("page")) if (
-        origin.lower() == "auto_promoted" and first_matched
-    ) else None
-
-    return origin, (str(promoted_path) if promoted_path else None), promoted_page
 
 
 def format_slot_checklist_label(slot: Dict[str, Any], fallback: str = "") -> str:
@@ -153,7 +128,7 @@ def build_item_context_map(
     `reconciliation_json` dict or a merged client payload.
 
     When `include_path_fallbacks` is True, also registers non-clobbering
-    `extra:<rel_path>` fallback keys and promoted-upload keys for archive/binder use.
+    `extra:<rel_path>` fallback keys for archive/binder use.
     """
     ctx_map: Dict[str, Dict[str, Any]] = {}
     if not isinstance(source, dict):
@@ -176,12 +151,6 @@ def build_item_context_map(
             "mined_nuggets": _normalize_nuggets(slot.get("mined_nuggets")),
         }
         ctx_map[f"slot:{idx}"] = entry
-
-        if include_path_fallbacks:
-            origin, promoted_path, promoted_page = resolve_slot_promotion_info(slot)
-            if origin.lower() == "auto_promoted" and promoted_path:
-                ctx_map[build_extra_item_key(promoted_path, promoted_page)] = entry
-                ctx_map.setdefault(f"extra:{promoted_path}", entry)
 
     raw_extras = source.get("extra_uploads")
     if raw_extras is None:
@@ -305,6 +274,38 @@ def resolve_qbo_id_by_sp_folder(
 # =============================================================================
 # SHAREPOINT IMMUTABLE URL BUILDER & MICROSOFT GRAPH RESOLVER
 # =============================================================================
+def normalize_http_url(raw_value: Any) -> Optional[str]:
+    """
+    Normalizes a SharePoint Hyperlink column value (Graph dict or plain string)
+    into a safe http(s) URL string, or returns None if blank/invalid.
+    """
+    candidate = ""
+    if isinstance(raw_value, dict):
+        for key in ("Url", "url"):
+            val = raw_value.get(key)
+            if isinstance(val, str) and val.strip():
+                candidate = val.strip()
+                break
+    elif isinstance(raw_value, str):
+        text = raw_value.strip()
+        if ", " in text:
+            head = text.split(", ", 1)[0].strip()
+            if head and not any(ch.isspace() for ch in head):
+                candidate = head
+            else:
+                candidate = text
+        else:
+            candidate = text
+
+    if not candidate or len(candidate) > 4096 or re.search(r"[\x00-\x1f\x7f]", candidate):
+        return None
+
+    parsed = urllib.parse.urlsplit(candidate)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return candidate
+
+
 def build_durable_sp_url(
     sp_unique_id: Optional[str],
     page: Optional[int] = None,
@@ -336,9 +337,11 @@ class GraphSharePointResolver:
     def __init__(
         self,
         drive_id: Optional[str] = None,
+        altdrive_id: Optional[str] = None,
         graph_token: Optional[str] = None,
     ):
         self.drive_id = (drive_id or os.environ.get("SP_DRIVE_ID") or "").strip()
+        self.altdrive_id = (altdrive_id or os.environ.get("SP_ALTDRIVE_ID") or "").strip()
         self.graph_token = (graph_token or os.environ.get("M365_GRAPH_TOKEN") or "").strip()
 
     @property
@@ -398,6 +401,49 @@ class GraphSharePointResolver:
 
         return results
 
+    def get_folder_client_log_url(
+        self,
+        graph_folder_path: str,
+        field_name: str = "ClientLog",
+    ) -> Optional[str]:
+        """
+        Fetches a Hyperlink custom column (default: 'ClientLog') from the SharePoint
+        listItem for `graph_folder_path` relative to drive root.
+
+        Returns:
+          - Normalized http(s) URL string if present and valid
+          - '' if Graph lookup succeeded and the column is blank/unset (or invalid)
+          - None if Graph is not configured, path is empty, or the folder returned 404
+        """
+        if not self.is_configured:
+            return None
+
+        clean_path = (graph_folder_path or "").strip("/")
+        if not clean_path:
+            return None
+
+        clean_path += " - SHARED"
+
+        encoded_path = urllib.parse.quote(clean_path, safe="/")
+        url = (
+            f"https://graph.microsoft.com/v1.0/drives/{self.altdrive_id}"
+            f"/root:/{encoded_path}:/listItem?$expand=fields"
+        )
+        try:
+            data = self._graph_get_json(url)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+
+        fields = data.get("fields") if isinstance(data, dict) else None
+        if not isinstance(fields, dict):
+            return ""
+        raw_val = fields.get(field_name)
+        if raw_val is None:
+            return ""
+        return normalize_http_url(raw_val) or ""
+
 
 # =============================================================================
 # DETERMINISTIC READINESS TIER EVALUATOR
@@ -446,13 +492,12 @@ def evaluate_readiness(
             matched_or_waived += 1
             continue
 
-        origin = (slot.get("origin") or "").strip().lower()
         doc_type = (slot.get("expected_doc_type") or "other").strip().lower()
         ai_severity = (slot.get("blocker_severity") or "").strip()
 
         if status == "Partial":
             is_hard = True
-        elif is_synthetic or origin == "auto_promoted":
+        elif is_synthetic:
             is_hard = False
         else:
             is_hard = (
@@ -478,6 +523,20 @@ def evaluate_readiness(
     return "Ready", 0
 
 
+def _ta_disposition_to_effective_status(
+    ta_disposition: Optional[str],
+    fallback_status: str,
+) -> str:
+    disp = (ta_disposition or "").strip()
+    if disp == "Include":
+        return "Matched"
+    if disp == "Waived / N/A":
+        return "Waived_NA"
+    if disp == "Missing / Partial":
+        return "Partial" if fallback_status == "Partial" else "Missing"
+    return fallback_status
+
+
 def recompute_effective_reconciliation_stats(
     conn: sqlite3.Connection,
     qbo_id: str,
@@ -485,9 +544,8 @@ def recompute_effective_reconciliation_stats(
 ) -> Optional[Tuple[str, int]]:
     """
     Recomputes effective readiness and slot tallies for an already-scanned client by
-    merging stored `reconciliation_json` with any `preparer_annotations` overrides
-    or promoted extra uploads, and persists the updated summary columns back to
-    `client_reconciliations`.
+    merging stored `reconciliation_json` with any `preparer_annotations` TA disposition
+    overrides, and persists the updated summary columns back to `client_reconciliations`.
 
     Returns `(readiness_tier, blocker_count)` if a reconciliation row exists, else `None`.
     """
@@ -500,29 +558,22 @@ def recompute_effective_reconciliation_stats(
 
     ann_rows = conn.execute(
         """
-        SELECT item_key, manual_status
+        SELECT item_key, ta_disposition
         FROM preparer_annotations
-        WHERE qbo_id = ? AND tax_year = ? AND manual_status IS NOT NULL
+        WHERE qbo_id = ? AND tax_year = ? AND ta_disposition <> 'Needs Review'
         """,
         (qbo_id, tax_year),
     ).fetchall()
 
-    slot_overrides: Dict[int, str] = {}
-    extra_overrides: Dict[str, str] = {}
-    promoted_extras = set()
+    slot_dispositions: Dict[int, str] = {}
     for a in ann_rows:
         key = a["item_key"] or ""
-        ms = a["manual_status"]
+        td = a["ta_disposition"]
         if key.startswith("slot:"):
             try:
-                slot_overrides[int(key.split(":", 1)[1])] = ms
+                slot_dispositions[int(key.split(":", 1)[1])] = td
             except (ValueError, IndexError):
                 continue
-        elif key.startswith("extra:"):
-            extra_suffix = key.split(":", 1)[1]
-            extra_overrides[extra_suffix] = ms
-            if ms == PROMOTED_EXTRA_STATUS:
-                promoted_extras.add(extra_suffix)
 
     try:
         recon = json.loads(recon_row["reconciliation_json"])
@@ -530,42 +581,22 @@ def recompute_effective_reconciliation_stats(
         raise ValueError(
             f"Malformed reconciliation_json for qbo_id={qbo_id!r}, tax_year={tax_year!r}: {exc}"
         ) from exc
-    checklist_source = str(recon.get("checklist_source") or "proconnect").strip().lower()
+
+    checklist_source = str(recon.get("checklist_source") or "").strip().lower()
     slots = [dict(s) for s in (recon.get("checklist_results") or [])]
 
     for s in slots:
         idx = int(s["slot_index"])
-        origin, promoted_path, promoted_page = resolve_slot_promotion_info(s)
-        if origin.lower() == "auto_promoted" and promoted_path:
-            promoted_suffix = build_extra_item_key(promoted_path, promoted_page).split(":", 1)[1]
-            override_status = extra_overrides.get(promoted_suffix) or extra_overrides.get(promoted_path)
-        else:
-            override_status = slot_overrides.get(idx)
-        s["effective_status"] = override_status or s.get("status") or "Missing"
+        base_status = s.get("status") or "Missing"
+        s["effective_status"] = _ta_disposition_to_effective_status(
+            slot_dispositions.get(idx), base_status
+        )
 
-    remaining_extras = []
-    for ex in recon.get("extra_or_unmatched_uploads") or []:
-        fp = ex.get("file_path") or ""
-        ex_page = normalize_extra_page(ex.get("page"))
-        ex_suffix = build_extra_item_key(fp, ex_page).split(":", 1)[1]
-        if ex_suffix in promoted_extras or (ex_page is None and fp in promoted_extras):
-            slots.append(
-                {
-                    "slot_index": len(slots),
-                    "expected_doc_type": "other",
-                    "checklist_text": ex.get("detected_summary") or fp,
-                    "status": "Matched",
-                    "effective_status": "Matched",
-                    "blocker_severity": "Soft_Deduction",
-                    "origin": "manual_promoted",
-                }
-            )
-        else:
-            remaining_extras.append(ex)
+    extras = list(recon.get("extra_or_unmatched_uploads") or [])
 
     readiness_tier, blocker_count = evaluate_readiness(
         slots,
-        remaining_extras,
+        extras,
         checklist_source=checklist_source,
     )
 
@@ -579,7 +610,7 @@ def recompute_effective_reconciliation_stats(
         for s in slots
         if s["effective_status"] in ("Missing", "Wrong_Tax_Year", "Encrypted_Unreadable")
     )
-    extra_uploads_count = len(remaining_extras)
+    extra_uploads_count = len(extras)
     completion_pct = round((matched_count / total_slots) * 100.0, 2) if total_slots > 0 else 100.0
 
     conn.execute(
@@ -639,7 +670,7 @@ CREATE TABLE IF NOT EXISTS file_extractions (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
     rel_path TEXT NOT NULL,
-    extraction_version TEXT NOT NULL DEFAULT 'v2',
+    extraction_version TEXT NOT NULL DEFAULT 'v1',
     file_size INTEGER NOT NULL,
     mtime_ts REAL NOT NULL,
     sha256 TEXT NOT NULL,
@@ -672,6 +703,7 @@ CREATE TABLE IF NOT EXISTS client_reconciliations (
     completion_pct REAL NOT NULL DEFAULT 0.0,
     reconciliation_json TEXT NOT NULL,
     last_client_upload_at TEXT,
+    last_openai_scan_at TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (qbo_id, tax_year),
     FOREIGN KEY (qbo_id, tax_year) REFERENCES engaged_clients(qbo_id, tax_year) ON DELETE CASCADE
@@ -680,7 +712,7 @@ CREATE TABLE IF NOT EXISTS client_reconciliations (
 CREATE INDEX IF NOT EXISTS idx_reconciliations_tier
 ON client_reconciliations (tax_year, readiness_tier);
 
--- 3. Shared bridge: Human workflow state, queue flags, and Phase 3 archive lock
+-- 3. Shared bridge: Human workflow state, queue flags, and archive lock
 CREATE TABLE IF NOT EXISTS client_workflow (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
@@ -697,6 +729,7 @@ CREATE TABLE IF NOT EXISTS client_workflow (
     archived_sp_unique_id TEXT,
     bu_archived_rel_path TEXT,
     bu_archived_sp_unique_id TEXT,
+    client_log_url TEXT,
     archived_at TEXT,
     archived_by TEXT,
     updated_at TEXT NOT NULL,
@@ -707,18 +740,16 @@ CREATE TABLE IF NOT EXISTS client_workflow (
 CREATE INDEX IF NOT EXISTS idx_workflow_queue
 ON client_workflow (tax_year, refresh_pending, pa_event_pending, lifecycle_stage);
 
--- 4. CGI-owned: Preparer verification checkmarks, overrides, and notes
+-- 4. CGI-owned: TA disposition, TA note, and BU inclusion per workpaper item
 --    item_key format: 'slot:<slot_index>' or 'extra:<file_path>[#p<page>]'
 CREATE TABLE IF NOT EXISTS preparer_annotations (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
     item_key TEXT NOT NULL,
-    is_verified INTEGER NOT NULL DEFAULT 0 CHECK (is_verified IN (0, 1)),
-    manual_status TEXT
-        CHECK (manual_status IS NULL OR manual_status IN (
-            'Matched', 'Partial', 'Missing', 'Wrong_Tax_Year', 'Encrypted_Unreadable', 'Waived_NA'
-        )),
-    preparer_note TEXT NOT NULL DEFAULT '',
+    ta_disposition TEXT NOT NULL DEFAULT 'Needs Review'
+        CHECK (ta_disposition IN ('Needs Review', 'Include', 'Missing / Partial', 'Waived / N/A', 'Ignore')),
+    ta_note TEXT NOT NULL DEFAULT '',
+    bu_included INTEGER NOT NULL DEFAULT 0 CHECK (bu_included IN (0, 1)),
     updated_by TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (qbo_id, tax_year, item_key),
@@ -733,9 +764,9 @@ CREATE TABLE IF NOT EXISTS bu_recipes (
     tax_year TEXT NOT NULL,
     item_key TEXT NOT NULL,
     rel_path TEXT NOT NULL,
+    suggested_filename TEXT,
     source_sha256 TEXT NOT NULL DEFAULT '',
     source_sp_unique_id TEXT,
-    sort_order INTEGER NOT NULL DEFAULT 0,
     is_included INTEGER NOT NULL DEFAULT 1 CHECK (is_included IN (0, 1)),
     bookmark_title TEXT NOT NULL DEFAULT '',
     recipe_json TEXT NOT NULL,
@@ -746,7 +777,31 @@ CREATE TABLE IF NOT EXISTS bu_recipes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bu_recipes_client
-ON bu_recipes (qbo_id, tax_year, is_included, sort_order);
+ON bu_recipes (qbo_id, tax_year, is_included);
+
+-- 5b. CGI-owned: Master BU Binder recipe (TOC ordering + overall preparer note)
+CREATE TABLE IF NOT EXISTS bu_binder_recipes (
+    qbo_id TEXT NOT NULL,
+    tax_year TEXT NOT NULL,
+    ordered_items_json TEXT NOT NULL DEFAULT '[]',
+    binder_note TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (qbo_id, tax_year),
+    FOREIGN KEY (qbo_id, tax_year) REFERENCES engaged_clients(qbo_id, tax_year) ON DELETE CASCADE
+);
+
+-- 6. CGI-owned: Virtual display aliases keyed by SharePoint immutable listItemUniqueId
+CREATE TABLE IF NOT EXISTS file_aliases (
+    qbo_id TEXT NOT NULL,
+    tax_year TEXT NOT NULL,
+    sp_unique_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (qbo_id, tax_year, sp_unique_id),
+    FOREIGN KEY (qbo_id, tax_year) REFERENCES engaged_clients(qbo_id, tax_year) ON DELETE CASCADE
+);
 """
 
 
@@ -854,6 +909,117 @@ def ensure_workflow_row(conn: sqlite3.Connection, qbo_id: str, tax_year: str) ->
         """,
         (qbo_id, tax_year, now),
     )
+
+
+def update_client_log_url(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    client_log_url: Optional[str],
+) -> None:
+    """
+    Persists `client_workflow.client_log_url` after a successful Graph lookup.
+    Pass `None` to leave the existing DB value untouched, ''/whitespace to clear it
+    to SQL NULL, or a valid http(s) URL string to store it.
+    """
+    if client_log_url is None:
+        return
+    stripped = client_log_url.strip()
+    if not stripped:
+        clean_url: Optional[str] = None
+    else:
+        clean_url = normalize_http_url(stripped)
+        if not clean_url:
+            raise ValueError(f"Invalid client_log_url: {client_log_url!r}")
+
+    now = utc_now_iso()
+    ensure_workflow_row(conn, qbo_id, tax_year)
+    conn.execute(
+        """
+        UPDATE client_workflow
+        SET client_log_url = ?, updated_at = ?
+        WHERE qbo_id = ? AND tax_year = ?
+          AND COALESCE(client_log_url, '') <> COALESCE(?, '')
+        """,
+        (clean_url, now, qbo_id, tax_year, clean_url),
+    )
+
+
+def normalize_sp_unique_id(sp_unique_id: Optional[str]) -> str:
+    """Normalizes a SharePoint listItemUniqueId GUID (stripped, no braces)."""
+    return (sp_unique_id or "").strip().strip("{}")
+
+
+def get_file_aliases_map(
+    conn: sqlite3.Connection, qbo_id: str, tax_year: str
+) -> Dict[str, str]:
+    """Returns {normalized_sp_unique_id: display_name} for a client/tax year."""
+    rows = conn.execute(
+        """
+        SELECT sp_unique_id, display_name
+        FROM file_aliases
+        WHERE qbo_id = ? AND tax_year = ?
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
+    return {
+        normalize_sp_unique_id(r["sp_unique_id"]): r["display_name"]
+        for r in rows
+        if r["sp_unique_id"] and r["display_name"]
+    }
+
+
+def upsert_file_alias(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    sp_unique_id: str,
+    display_name: str,
+    updated_by: str,
+) -> str:
+    """Inserts or updates a virtual display alias for a SharePoint file."""
+    clean_uid = normalize_sp_unique_id(sp_unique_id)
+    clean_name = (display_name or "").strip()
+    if not clean_uid:
+        raise ValueError("sp_unique_id is required for file alias.")
+    if not clean_name:
+        raise ValueError("display_name cannot be empty.")
+    if "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
+        raise ValueError("display_name must be a valid filename without path separators.")
+
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO file_aliases (qbo_id, tax_year, sp_unique_id, display_name, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(qbo_id, tax_year, sp_unique_id) DO UPDATE SET
+            display_name = excluded.display_name,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at
+        """,
+        (qbo_id, tax_year, clean_uid, clean_name, updated_by, now),
+    )
+    return clean_name
+
+
+def delete_file_alias(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    sp_unique_id: str,
+) -> bool:
+    """Deletes a virtual display alias for a SharePoint file. Returns True if a row was removed."""
+    clean_uid = normalize_sp_unique_id(sp_unique_id)
+    if not clean_uid:
+        return False
+    cur = conn.execute(
+        """
+        DELETE FROM file_aliases
+        WHERE qbo_id = ? AND tax_year = ? AND sp_unique_id = ?
+        """,
+        (qbo_id, tax_year, clean_uid),
+    )
+    return cur.rowcount > 0
 
 
 # =============================================================================

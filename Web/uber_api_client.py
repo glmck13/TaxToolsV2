@@ -8,8 +8,8 @@ Requires an active row in `engaged_clients` for (qbo_id, tax_year) and merges:
   2. Latest AI reconciliation JSON (`client_reconciliations`, if scanned)
   3. Immutable SharePoint `listItemUniqueId` URLs (`file_extractions` + `build_smart_sp_url`)
   4. Human workflow flags (`client_workflow`)
-  5. Preparer verification checkmarks, manual overrides, notes, and promoted uploads (`preparer_annotations`)
-  6. Declarative Backup Detail (BU) recipes & freshness status (`bu_recipes`)
+  5. TA dispositions, TA notes, and BU inclusion flags (`preparer_annotations`)
+  6. Declarative Backup Detail (BU) recipes & freshness status (`bu_recipes`, `bu_binder_recipes`)
 """
 
 import json
@@ -28,16 +28,13 @@ from uber_core import (
     get_cgi_query_params,
     get_default_tax_year,
     get_engaged_client,
+    get_file_aliases_map,
     normalize_extra_page,
-    resolve_slot_promotion_info,
+    normalize_http_url,
+    normalize_sp_unique_id,
     send_error,
     send_json,
 )
-
-# SharePoint site & document library defaults (overridable via environment)
-DEFAULT_SP_SITE_URL = "https://tarrantadvisors.sharepoint.com/sites/Company"
-DEFAULT_SP_LIB_NAME = "Shared Documents"
-PROMOTED_EXTRA_STATUSES = {"Matched"}
 
 ROLLUP_LABEL_MAP = {
     "wages": "Wages",
@@ -59,6 +56,19 @@ ROLLUP_LABEL_MAP = {
 _CURRENCY_RE = re.compile(
     r"^\(?-?\$?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\)?$"
 )
+
+
+def _ta_to_effective_status(ta_disposition: str, ai_status: str) -> str:
+    """Maps a TA disposition onto the slot effective status when triaged."""
+    if ta_disposition == "Include":
+        return "Matched"
+    if ta_disposition == "Waived / N/A":
+        return "Waived_NA"
+    if ta_disposition == "Missing / Partial":
+        return "Partial"
+    if ta_disposition == "Ignore":
+        return "Ignore"
+    return ai_status
 
 
 def _parse_dollar_amount(raw_val: str) -> Optional[float]:
@@ -95,7 +105,14 @@ def _compute_financial_rollup(merged_slots: List[dict], merged_extras: List[dict
             _accumulate(slot.get("mined_nuggets") or [])
 
     for ex in merged_extras:
-        if (ex.get("preparer_bucket") or "") in {"Tax_Supporting", "Medical_Itemized"}:
+        ann = ex.get("annotation") or {}
+        ta_disp = ann.get("ta_disposition") or "Needs Review"
+        if ta_disp == "Ignore":
+            continue
+        if ta_disp == "Include" or (ex.get("preparer_bucket") or "") in {
+            "Tax_Supporting",
+            "Medical_Itemized",
+        }:
             _accumulate(ex.get("mined_nuggets") or [])
 
     ordered_keys = [
@@ -147,8 +164,8 @@ def build_smart_sp_url(
     if not sp_folder or not container_path:
         return build_durable_sp_url(unique_id, page=None) if unique_id else None
 
-    site_url = (os.environ.get("SP_SITE_URL") or DEFAULT_SP_SITE_URL).rstrip("/")
-    lib_name = (os.environ.get("SP_DOC_LIB_NAME") or DEFAULT_SP_LIB_NAME).strip("/")
+    site_url = os.environ.get("SP_SITE_URL", "").rstrip("/")
+    lib_name = "Shared Documents"
 
     parsed = urlparse(site_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
@@ -199,7 +216,6 @@ def _serialize_bu_recipes(
             "source_sha256": saved_sha,
             "live_sha256": live_sha,
             "source_sp_unique_id": r["source_sp_unique_id"],
-            "sort_order": int(r["sort_order"]),
             "is_included": is_inc,
             "bookmark_title": r["bookmark_title"] or "",
             "freshness": freshness,
@@ -213,14 +229,49 @@ def _serialize_bu_recipes(
     return bu_list, bu_by_key_path, included_count
 
 
+def _load_bu_binder_recipe(
+    db: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+) -> Optional[dict]:
+    try:
+        row = db.execute(
+            """
+            SELECT ordered_items_json, binder_note, updated_by, updated_at
+            FROM bu_binder_recipes
+            WHERE qbo_id = ? AND tax_year = ?
+            """,
+            (qbo_id, tax_year),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+
+    if not row:
+        return None
+
+    try:
+        parsed_items = json.loads(row["ordered_items_json"]) if row["ordered_items_json"] else []
+        if not isinstance(parsed_items, list):
+            parsed_items = []
+    except Exception:
+        parsed_items = []
+
+    return {
+        "ordered_items": parsed_items,
+        "binder_note": row["binder_note"] or "",
+        "updated_by": row["updated_by"],
+        "updated_at": row["updated_at"],
+    }
+
+
 def build_merged_client_payload(
     qbo_id: str,
     tax_year: str,
     conn: Optional[sqlite3.Connection] = None,
 ) -> Optional[dict]:
     """
-    Reusable builder shared by both `uberapp_client.py` (live JSON API)
-    and `uberapp_archive.py` (Phase 3 static HTML workpaper export).
+    Reusable builder shared by both `uber_api_client.py` (live JSON API)
+    and `uber_api_archive.py` (static HTML workpaper export).
     Returns None if (qbo_id, tax_year) is not present in `engaged_clients`.
     """
     owns_conn = conn is None
@@ -238,6 +289,7 @@ def build_merged_client_payload(
                 pa_event_pending, pa_last_event_at, last_error,
                 archived_rel_path, archived_sp_unique_id,
                 bu_archived_rel_path, bu_archived_sp_unique_id,
+                client_log_url,
                 archived_at, archived_by
             FROM client_workflow
             WHERE qbo_id = ? AND tax_year = ?
@@ -256,7 +308,8 @@ def build_merged_client_payload(
                 readiness_tier, blocker_count,
                 matched_count, partial_count, missing_count, total_slots,
                 extra_uploads_count, completion_pct, reconciliation_json,
-                last_client_upload_at, updated_at AS last_scanned_at
+                last_client_upload_at, last_openai_scan_at,
+                updated_at AS last_scanned_at
             FROM client_reconciliations
             WHERE qbo_id = ? AND tax_year = ?
             """,
@@ -274,7 +327,7 @@ def build_merged_client_payload(
 
         ann_rows = db.execute(
             """
-            SELECT item_key, is_verified, manual_status, preparer_note, updated_by, updated_at
+            SELECT item_key, ta_disposition, ta_note, bu_included, updated_by, updated_at
             FROM preparer_annotations
             WHERE qbo_id = ? AND tax_year = ?
             """,
@@ -284,20 +337,24 @@ def build_merged_client_payload(
         recipe_rows = db.execute(
             """
             SELECT item_key, rel_path, source_sha256, source_sp_unique_id,
-                   sort_order, is_included, bookmark_title, recipe_json,
+                   is_included, bookmark_title, recipe_json,
                    updated_by, updated_at
             FROM bu_recipes
             WHERE qbo_id = ? AND tax_year = ?
-            ORDER BY sort_order ASC, item_key ASC, rel_path ASC
+            ORDER BY item_key ASC, rel_path ASC
             """,
             (qbo_id, tax_year),
         ).fetchall()
+
+        bu_binder_recipe = _load_bu_binder_recipe(db, qbo_id, tax_year)
+        alias_by_uid = get_file_aliases_map(db, qbo_id, tax_year)
     finally:
         if owns_conn:
             db.close()
 
     client_name = engaged_row["client_name"]
     sp_folder = engaged_row["sp_folder"]
+    client_log_url = normalize_http_url(wf_row["client_log_url"])
 
     sha_by_path: Dict[str, str] = {
         row["rel_path"]: row["sha256"] for row in file_rows if row["sha256"]
@@ -314,7 +371,7 @@ def build_merged_client_payload(
             "tax_year": tax_year,
             "client_name": client_name,
             "sp_folder": sp_folder,
-            "checklist_source": "proconnect",
+            "checklist_source": "none",
             "not_scanned_yet": True,
             "workflow": {
                 "readiness_tier": "Not_Scanned",
@@ -325,12 +382,14 @@ def build_merged_client_payload(
                 "refresh_requested_at": wf_row["refresh_requested_at"],
                 "pa_event_pending": bool(wf_row["pa_event_pending"]),
                 "last_scanned_at": None,
+                "last_openai_scan_at": None,
                 "last_client_upload_at": None,
                 "last_error": wf_row["last_error"],
                 "archived_rel_path": None,
                 "archived_sp_url": None,
                 "bu_archived_rel_path": None,
                 "bu_archived_sp_url": None,
+                "client_log_url": client_log_url,
                 "bu_included_count": bu_included_count,
                 "archived_at": None,
                 "archived_by": None,
@@ -340,6 +399,7 @@ def build_merged_client_payload(
             "checklist_slots": [],
             "extra_uploads": [],
             "bu_recipes": bu_recipes,
+            "bu_binder_recipe": bu_binder_recipe,
         }
 
     uid_by_path: Dict[str, Optional[str]] = {
@@ -347,42 +407,34 @@ def build_merged_client_payload(
     }
     ann_by_key: Dict[str, dict] = {
         row["item_key"]: {
-            "is_verified": bool(row["is_verified"]),
-            "manual_status": row["manual_status"],
-            "preparer_note": row["preparer_note"] or "",
+            "ta_disposition": row["ta_disposition"] or "Needs Review",
+            "ta_note": row["ta_note"] or "",
+            "bu_included": bool(row["bu_included"]),
             "updated_by": row["updated_by"],
             "updated_at": row["updated_at"],
         }
         for row in ann_rows
     }
 
+    default_ann = {
+        "ta_disposition": "Needs Review",
+        "ta_note": "",
+        "bu_included": False,
+        "updated_by": None,
+        "updated_at": None,
+    }
+
     recon = json.loads(recon_row["reconciliation_json"])
     checklist_source = str(recon.get("checklist_source") or "").strip().lower()
-    default_origin = "synthetic" if checklist_source == "synthetic" else "proconnect"
+    default_origin = checklist_source
     merged_slots = []
 
     for slot in recon.get("checklist_results") or []:
         idx = int(slot["slot_index"])
-        origin, promoted_path, promoted_page = resolve_slot_promotion_info(
-            slot, default_origin=default_origin
-        )
-        ann_key = (
-            build_extra_item_key(promoted_path, promoted_page)
-            if (origin.lower() == "auto_promoted" and promoted_path)
-            else f"slot:{idx}"
-        )
-        ann = ann_by_key.get(
-            ann_key,
-            {
-                "is_verified": False,
-                "manual_status": None,
-                "preparer_note": "",
-                "updated_by": None,
-                "updated_at": None,
-            },
-        )
-        ai_status = slot.get("status") or "Missing"
-        effective_status = ann["manual_status"] or ai_status
+        ann_key = f"slot:{idx}"
+        ann = ann_by_key.get(ann_key, dict(default_ann))
+        ai_status = slot["status"]
+        effective_status = _ta_to_effective_status(ann["ta_disposition"], ai_status)
 
         enriched_matched = []
         for mf in slot.get("matched_files") or []:
@@ -395,12 +447,13 @@ def build_merged_client_payload(
                 or uid_by_path.get(container_rp)
             )
             file_sha = sha_by_path.get(rp) or sha_by_path.get(container_rp) or ""
-            bu_rec = bu_by_key_path.get((ann_key, rp)) or bu_by_key_path.get((f"slot:{idx}", rp))
+            bu_rec = bu_by_key_path.get((ann_key, rp))
             enriched_matched.append(
                 {
                     "rel_path": rp,
                     "page": pg,
                     "sp_unique_id": uid,
+                    "display_name": alias_by_uid.get(normalize_sp_unique_id(uid)),
                     "sha256": file_sha,
                     "sp_url": build_smart_sp_url(sp_folder, rp, uid, page=pg),
                     "bu_recipe": bu_rec,
@@ -420,6 +473,7 @@ def build_merged_client_payload(
                 {
                     "rel_path": rp,
                     "sp_unique_id": uid,
+                    "display_name": alias_by_uid.get(normalize_sp_unique_id(uid)),
                     "sp_url": build_smart_sp_url(sp_folder, rp, uid),
                 }
             )
@@ -427,13 +481,19 @@ def build_merged_client_payload(
         merged_slots.append(
             {
                 "slot_index": idx,
-                "expected_doc_type": slot.get("expected_doc_type") or "other",
+                "expected_doc_type": slot["expected_doc_type"],
                 "checklist_text": slot.get("checklist_text") or "",
                 "ai_status": ai_status,
+                "ai_disposition": (
+                    "Include"
+                    if ai_status == "Matched"
+                    else ai_status
+                    if ai_status in {"Partial", "Missing"}
+                    else "Ignore"
+                ),
                 "effective_status": effective_status,
-                "blocker_severity": slot.get("blocker_severity") or "Soft_Deduction",
-                "origin": origin,
-                "promoted_from_path": promoted_path,
+                "blocker_severity": slot["blocker_severity"],
+                "origin": default_origin,
                 "matched_files": enriched_matched,
                 "superseded_files": enriched_superseded,
                 "suggested_filename": slot.get("suggested_filename"),
@@ -455,61 +515,26 @@ def build_merged_client_payload(
         )
         file_sha = sha_by_path.get(fp) or sha_by_path.get(container_fp) or ""
         ann_key = build_extra_item_key(fp, ex_page)
-        ann = ann_by_key.get(
-            ann_key,
-            {
-                "is_verified": False,
-                "manual_status": None,
-                "preparer_note": "",
-                "updated_by": None,
-                "updated_at": None,
-            },
-        )
+        ann = ann_by_key.get(ann_key, dict(default_ann))
         sp_url = build_smart_sp_url(sp_folder, fp, uid, page=ex_page)
-        bu_rec = bu_by_key_path.get((ann_key, fp)) or bu_by_key_path.get((f"extra:{fp}", fp))
-
-        if ann["manual_status"] in PROMOTED_EXTRA_STATUSES:
-            next_idx = (
-                max((int(s["slot_index"]) for s in merged_slots), default=-1) + 1
-            )
-            merged_slots.append(
-                {
-                    "slot_index": next_idx,
-                    "expected_doc_type": "other",
-                    "checklist_text": ex.get("detected_summary") or fp,
-                    "ai_status": "Matched",
-                    "effective_status": "Matched",
-                    "blocker_severity": "Soft_Deduction",
-                    "origin": "manual_promoted",
-                    "promoted_from_path": fp,
-                    "matched_files": [
-                        {
-                            "rel_path": fp,
-                            "page": ex_page,
-                            "sp_unique_id": uid,
-                            "sha256": file_sha,
-                            "sp_url": sp_url,
-                            "bu_recipe": bu_rec,
-                        }
-                    ],
-                    "superseded_files": [],
-                    "suggested_filename": ex.get("suggested_filename") or fp,
-                    "mined_nuggets": ex.get("mined_nuggets") or [],
-                    "notes": f"Promoted from Additional Uploads by {ann['updated_by'] or 'Preparer'}.",
-                    "annotation": ann,
-                }
-            )
-            continue
+        bu_rec = bu_by_key_path.get((ann_key, fp))
+        bucket = ex["preparer_bucket"]
 
         merged_extras.append(
             {
                 "file_path": fp,
                 "page": ex_page,
-                "preparer_bucket": ex.get("preparer_bucket") or "Tax_Supporting",
+                "preparer_bucket": bucket,
+                "ai_disposition": (
+                    "Ignore"
+                    if (ex.get("flag") in {"Duplicate", "Wrong_Tax_Year"} or bucket == "Ignore_Admin")
+                    else "Include"
+                ),
                 "detected_summary": ex.get("detected_summary") or "",
                 "suggested_filename": ex.get("suggested_filename") or fp,
                 "flag": ex.get("flag"),
                 "sp_unique_id": uid,
+                "display_name": alias_by_uid.get(normalize_sp_unique_id(uid)),
                 "sha256": file_sha,
                 "sp_url": sp_url,
                 "mined_nuggets": ex.get("mined_nuggets") or [],
@@ -518,7 +543,7 @@ def build_merged_client_payload(
             }
         )
 
-    # Re-evaluate readiness dynamically so human overrides & promoted uploads reflect immediately
+    # Re-evaluate readiness dynamically so TA disposition overrides reflect immediately
     effective_readiness, effective_blockers = evaluate_readiness(
         merged_slots,
         merged_extras,
@@ -555,12 +580,14 @@ def build_merged_client_payload(
             "refresh_requested_at": wf_row["refresh_requested_at"],
             "pa_event_pending": bool(wf_row["pa_event_pending"]),
             "last_scanned_at": recon_row["last_scanned_at"],
+            "last_openai_scan_at": recon_row["last_openai_scan_at"],
             "last_client_upload_at": recon_row["last_client_upload_at"],
             "last_error": wf_row["last_error"],
             "archived_rel_path": wf_row["archived_rel_path"],
             "archived_sp_url": build_durable_sp_url(archived_uid),
             "bu_archived_rel_path": wf_row["bu_archived_rel_path"],
             "bu_archived_sp_url": build_durable_sp_url(bu_archived_uid),
+            "client_log_url": client_log_url,
             "bu_included_count": bu_included_count,
             "archived_at": wf_row["archived_at"],
             "archived_by": wf_row["archived_by"],
@@ -570,6 +597,7 @@ def build_merged_client_payload(
         "checklist_slots": merged_slots,
         "extra_uploads": merged_extras,
         "bu_recipes": bu_recipes,
+        "bu_binder_recipe": bu_binder_recipe,
     }
 
 

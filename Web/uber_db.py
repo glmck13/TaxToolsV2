@@ -7,7 +7,7 @@ Inspection Subcommands:
   schema [table]                              Print live SQLite DDL (tables & indexes) from sqlite_master
   check                                       Run PRAGMA integrity_check and foreign_key_check
   list                                        List all engaged clients for the target tax year
-  show <qbo_id> [--json]                      Inspect full state (engaged, workflow, recon, files, annotations, recipes)
+  show <qbo_id> [--json]                      Inspect full state (engaged, workflow, recon, files, annotations, recipes, aliases)
   recon <qbo_id> [--hide-ignored]             Pretty-print checklist & extra uploads reconciliation summary
   files <qbo_id> [--json]                     Inspect cached file_extractions for a client
   annotations <qbo_id>                        Inspect preparer_annotations for a client
@@ -38,10 +38,10 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-import uber_env  # noqa: F401  # Ensures .env is loaded before resolving DB/year
+import uber_config  # noqa: F401  # Ensures .env is loaded before resolving DB/year
 from uber_core import (
     VALID_LIFECYCLE_STAGES,
-    VALID_MANUAL_STATUSES,
+    VALID_TA_DISPOSITIONS,
     connect_db,
     ensure_workflow_row,
     get_engaged_client,
@@ -174,6 +174,7 @@ def cmd_summary(conn: sqlite3.Connection, db_path: Path, tax_year: str) -> None:
         ("client_workflow", "WHERE tax_year = ?"),
         ("preparer_annotations", "WHERE tax_year = ?"),
         ("bu_recipes", "WHERE tax_year = ?"),
+        ("file_aliases", "WHERE tax_year = ?"),
     ]
     print("Table Row Counts:")
     for tbl, where in tables:
@@ -307,7 +308,7 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
     ).fetchall()
     annots = conn.execute(
         """
-        SELECT item_key, is_verified, manual_status, preparer_note, updated_by, updated_at
+        SELECT item_key, ta_disposition, ta_note, bu_included, updated_by, updated_at
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ?
         ORDER BY item_key ASC;
@@ -316,11 +317,20 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
     ).fetchall()
     recipes = conn.execute(
         """
-        SELECT item_key, rel_path, sort_order, is_included, bookmark_title,
+        SELECT item_key, rel_path, suggested_filename, sort_order, is_included, bookmark_title,
                source_sha256, updated_by, updated_at
         FROM bu_recipes
         WHERE qbo_id = ? AND tax_year = ?
         ORDER BY sort_order ASC, item_key ASC, rel_path ASC;
+        """,
+        (qbo_id, tax_year),
+    ).fetchall()
+    aliases = conn.execute(
+        """
+        SELECT sp_unique_id, display_name, updated_by, updated_at
+        FROM file_aliases
+        WHERE qbo_id = ? AND tax_year = ?
+        ORDER BY display_name ASC;
         """,
         (qbo_id, tax_year),
     ).fetchall()
@@ -359,17 +369,25 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
     print(f"\n=== PREPARER ANNOTATIONS ({len(annots)}) ===")
     for a in annots:
         print(
-            f"  {a['item_key']} | verified={a['is_verified']} | "
-            f"override={a['manual_status']} | note={a['preparer_note']!r} ({a['updated_by']})"
+            f"  {a['item_key']} | ta_disposition={a['ta_disposition']} | "
+            f"bu_included={a['bu_included']} | ta_note={a['ta_note']!r} ({a['updated_by']})"
         )
 
     print(f"\n=== BU RECIPES ({len(recipes)}) ===")
     for b in recipes:
         inc_flag = "INC" if b["is_included"] else "SKIP"
         sha_short = b["source_sha256"][:10] if b["source_sha256"] else "none"
+        sugg_str = f", sugg={b['suggested_filename']!r}" if b["suggested_filename"] else ""
         print(
             f"  [{inc_flag}] #{b['sort_order']} {b['item_key']} -> {b['rel_path']} "
-            f"(title={b['bookmark_title']!r}, sha={sha_short}..., by={b['updated_by']})"
+            f"(title={b['bookmark_title']!r}{sugg_str}, sha={sha_short}..., by={b['updated_by']})"
+        )
+
+    print(f"\n=== FILE ALIASES ({len(aliases)}) ===")
+    for al in aliases:
+        print(
+            f"  {al['sp_unique_id']} -> {al['display_name']!r} "
+            f"({al['updated_by']} @ {al['updated_at']})"
         )
 
 
@@ -469,7 +487,7 @@ def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Non
     require_engaged(conn, qbo_id, tax_year)
     rows = conn.execute(
         """
-        SELECT item_key, is_verified, manual_status, preparer_note, updated_by, updated_at
+        SELECT item_key, ta_disposition, ta_note, bu_included, updated_by, updated_at
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ?
         ORDER BY item_key ASC;
@@ -484,8 +502,8 @@ def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Non
     print(f"Preparer annotations for ({qbo_id}, {tax_year}): {len(rows)} row(s)")
     for a in rows:
         print(
-            f"  {a['item_key']:<28} verified={a['is_verified']} | "
-            f"override={str(a['manual_status']):<20} | note={a['preparer_note']!r} "
+            f"  {a['item_key']:<28} ta_disposition={a['ta_disposition']:<18} | "
+            f"bu={a['bu_included']} | ta_note={a['ta_note']!r} "
             f"[{a['updated_by']} @ {a['updated_at']}]"
         )
 
@@ -494,9 +512,9 @@ def cmd_recipes(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json:
     require_engaged(conn, qbo_id, tax_year)
     rows = conn.execute(
         """
-        SELECT b.item_key, b.rel_path, b.source_sha256, b.source_sp_unique_id,
-               b.sort_order, b.is_included, b.bookmark_title, b.recipe_json,
-               b.updated_by, b.updated_at,
+        SELECT b.item_key, b.rel_path, b.suggested_filename, b.source_sha256,
+               b.source_sp_unique_id, b.sort_order, b.is_included, b.bookmark_title,
+               b.recipe_json, b.updated_by, b.updated_at,
                f.sha256 AS live_sha256
         FROM bu_recipes b
         LEFT JOIN file_extractions f
@@ -522,7 +540,8 @@ def cmd_recipes(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json:
             freshness = "CURRENT"
         print(
             f"\n  #{r['sort_order']} [{inc_str}] [{freshness}] {r['item_key']} | {r['rel_path']}\n"
-            f"    bookmark={r['bookmark_title']!r} | by={r['updated_by']} @ {r['updated_at']}"
+            f"    bookmark={r['bookmark_title']!r} | suggested={r['suggested_filename']!r} | "
+            f"by={r['updated_by']} @ {r['updated_at']}"
         )
         if show_json and r["recipe_json"]:
             print(_pretty_json(r["recipe_json"], indent=4))
@@ -729,66 +748,64 @@ def cmd_set_annotation(
     qbo_id: str,
     tax_year: str,
     item_key: str,
-    verified: Optional[int],
-    status_override: Optional[str],
-    note: Optional[str],
+    ta_disposition: Optional[str],
+    ta_note: Optional[str],
+    bu_included: Optional[int],
     actor: str,
 ) -> None:
     require_engaged(conn, qbo_id, tax_year)
     if not is_valid_item_key(item_key):
         die("item_key must start with 'slot:' (e.g. 'slot:0') or 'extra:' (e.g. 'extra:2026/foo.pdf').")
 
-    clean_status: Optional[str] = None
-    if status_override is not None:
-        if status_override.lower() in {"none", "clear", ""}:
-            clean_status = None
-        elif status_override in VALID_MANUAL_STATUSES:
-            clean_status = status_override
+    clean_disp: Optional[str] = None
+    if ta_disposition is not None:
+        if ta_disposition in VALID_TA_DISPOSITIONS:
+            clean_disp = ta_disposition
         else:
             die(
-                f"Invalid --status '{status_override}'. Valid values: "
-                f"{', '.join(sorted(VALID_MANUAL_STATUSES))} (or 'none' to clear)."
+                f"Invalid --disposition '{ta_disposition}'. Valid values: "
+                f"{', '.join(sorted(VALID_TA_DISPOSITIONS))}."
             )
 
     existing = conn.execute(
         """
-        SELECT is_verified, manual_status, preparer_note
+        SELECT ta_disposition, ta_note, bu_included
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ? AND item_key = ?;
         """,
         (qbo_id, tax_year, item_key),
     ).fetchone()
 
-    final_verified = (
-        verified if verified is not None else (int(existing["is_verified"]) if existing else 0)
+    final_disp = (
+        clean_disp
+        if clean_disp is not None
+        else (existing["ta_disposition"] if existing else "Needs Review")
     )
-    final_status = (
-        clean_status
-        if status_override is not None
-        else (existing["manual_status"] if existing else None)
+    final_note = ta_note if ta_note is not None else (existing["ta_note"] if existing else "")
+    final_bu = (
+        bu_included if bu_included is not None else (int(existing["bu_included"]) if existing else 0)
     )
-    final_note = note if note is not None else (existing["preparer_note"] if existing else "")
 
     now = utc_now_iso()
     with conn:
         conn.execute(
             """
             INSERT INTO preparer_annotations
-                (qbo_id, tax_year, item_key, is_verified, manual_status, preparer_note, updated_by, updated_at)
+                (qbo_id, tax_year, item_key, ta_disposition, ta_note, bu_included, updated_by, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
-                is_verified = excluded.is_verified,
-                manual_status = excluded.manual_status,
-                preparer_note = excluded.preparer_note,
+                ta_disposition = excluded.ta_disposition,
+                ta_note = excluded.ta_note,
+                bu_included = excluded.bu_included,
                 updated_by = excluded.updated_by,
                 updated_at = excluded.updated_at;
             """,
-            (qbo_id, tax_year, item_key, final_verified, final_status, final_note, actor, now),
+            (qbo_id, tax_year, item_key, final_disp, final_note, final_bu, actor, now),
         )
         recompute_effective_reconciliation_stats(conn, qbo_id, tax_year)
     print(
         f"[OK] Saved annotation ({qbo_id}, {tax_year}, {item_key!r}): "
-        f"verified={final_verified}, status={final_status}, note={final_note!r}"
+        f"ta_disposition={final_disp!r}, bu_included={final_bu}, ta_note={final_note!r}"
     )
 
 
@@ -1034,9 +1051,9 @@ def main() -> None:
     p_set_ann = sub.add_parser("set-annotation", help="Create or update a preparer_annotations row")
     p_set_ann.add_argument("qbo_id", help="QBO Customer ID")
     p_set_ann.add_argument("item_key", help="Target key ('slot:<idx>' or 'extra:<rel_path>')")
-    p_set_ann.add_argument("--verified", type=int, choices=[0, 1], help="Set is_verified (0 or 1)")
-    p_set_ann.add_argument("--status", help="Set manual_status override (or 'none' to clear)")
-    p_set_ann.add_argument("--note", help="Set preparer_note text")
+    p_set_ann.add_argument("--disposition", help="Set ta_disposition")
+    p_set_ann.add_argument("--note", help="Set ta_note text")
+    p_set_ann.add_argument("--bu", type=int, choices=[0, 1], help="Set bu_included (0 or 1)")
     p_set_ann.add_argument("--actor", default="cli", help="Actor attribution (default: 'cli')")
 
     p_clr_ann = sub.add_parser("clear-annotation", help="Delete preparer_annotations row(s)")
@@ -1123,9 +1140,9 @@ def main() -> None:
                 str(args.qbo_id).strip(),
                 tax_year,
                 args.item_key.strip(),
-                args.verified,
-                args.status,
+                args.disposition,
                 args.note,
+                args.bu,
                 args.actor.strip() or "cli",
             )
         elif args.cmd == "clear-annotation":

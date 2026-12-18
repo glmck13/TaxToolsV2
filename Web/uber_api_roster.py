@@ -56,6 +56,7 @@ def main() -> None:
                     'proconnect'
                 ) AS checklist_source,
                 r.last_client_upload_at,
+                r.last_openai_scan_at,
                 r.updated_at AS last_scanned_at
             FROM engaged_clients e
             INNER JOIN client_workflow w
@@ -136,6 +137,7 @@ def main() -> None:
                 "refresh_pending": ref_pend,
                 "pa_event_pending": pa_pend,
                 "last_scanned_at": row["last_scanned_at"],
+                "last_openai_scan_at": row["last_openai_scan_at"],
                 "last_client_upload_at": row["last_client_upload_at"],
                 "last_error": row["last_error"],
             }

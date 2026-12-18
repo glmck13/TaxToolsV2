@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Tax Workpaper Portal</title>
-  <link rel="stylesheet" href="/css/uber.css?v=1.3">
+  <link rel="stylesheet" href="/css/uber.css?v=1.5">
 </head>
 <body>
   <header class="topbar">
@@ -152,53 +152,38 @@
         <p id="clientExecSummary" style="margin-bottom:0;"></p>
       </div>
 
-      <div class="card" style="margin-bottom:18px;">
-        <div class="toolbar">
-          <h3 style="margin:0;"><span id="checklistSectionTitle">ProConnect Organizer Checklist</span> (<span id="slotCountLabel">0</span>)</h3>
-          <div class="toolbar-right no-print">
-            <select id="slotStatusFilter">
-              <option value="ALL">Show All Slots</option>
-              <option value="OPEN">Open / Missing / Partial Only</option>
-              <option value="UNVERIFIED">Unverified Only</option>
-            </select>
-          </div>
-        </div>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:40px;">#</th>
-              <th style="width:110px;">Form</th>
-              <th>Checklist Item &amp; Extracted Nuggets</th>
-              <th style="width:150px;">Status</th>
-              <th style="width:240px;">Source Document(s)</th>
-              <th style="width:280px;">Notes &amp; Preparer Override</th>
-              <th style="width:95px;">Verified</th>
-            </tr>
-          </thead>
-          <tbody id="slotsTableBody"></tbody>
-        </table>
-      </div>
-
       <div class="card">
         <div class="toolbar">
-          <h3 style="margin:0;">Additional Client Uploads (<span id="extraCountLabel">0</span>)</h3>
-          <div class="bucket-tabs no-print" id="extraBucketTabs">
-            <button class="bucket-tab active" data-bucket="ALL" type="button">All</button>
-            <button class="bucket-tab" data-bucket="Tax_Supporting" type="button">Tax / Supporting</button>
-            <button class="bucket-tab" data-bucket="Medical_Itemized" type="button">Medical / Itemized</button>
-            <button class="bucket-tab" data-bucket="Ignore_Admin" type="button">Ignore / Admin</button>
+          <h3 style="margin:0;">Workpaper Documents (<span id="workpaperCountLabel">0</span>)</h3>
+          <div class="toolbar-right no-print">
+            <input id="workpaperSearchInput" type="text" placeholder="Filter form, file, or note..." size="26">
+            <select id="taDispositionFilter">
+              <option value="ALL">All TA Dispositions</option>
+              <option value="Needs Review">Needs Review</option>
+              <option value="Include">Include</option>
+              <option value="Missing / Partial">Missing / Partial</option>
+              <option value="Waived / N/A">Waived / N/A</option>
+              <option value="Ignore">Ignore</option>
+            </select>
+            <label style="font-size:12px;color:#475569;">
+              <input id="hideIgnoredCheckbox" type="checkbox"> Hide Ignored
+            </label>
           </div>
         </div>
-        <table class="data-table">
+        <table class="data-table" id="workpaperTable">
           <thead>
             <tr>
-              <th style="width:150px;">Category</th>
-              <th style="width:250px;">SharePoint File</th>
-              <th>Summary, Nuggets &amp; Preparer Note</th>
-              <th style="width:95px;">Reviewed</th>
+              <th class="sortable" data-wp-sort="checklist_num" title="Checklist #" style="width:42px;text-align:center;white-space:nowrap;">#</th>
+              <th class="sortable" data-wp-sort="form_category" style="width:140px;">Form/Category <span class="sort-indicator"></span></th>
+              <th class="sortable" data-wp-sort="source_file">Source File <span class="sort-indicator"></span></th>
+              <th class="sortable" data-wp-sort="ai_disposition" style="width:130px;">AI Disposition <span class="sort-indicator"></span></th>
+              <th class="sortable" data-wp-sort="ai_note">AI Note <span class="sort-indicator"></span></th>
+              <th class="sortable" data-wp-sort="ta_disposition" style="width:155px;">TA Disposition <span class="sort-indicator"></span></th>
+              <th style="width:220px;">TA Note</th>
+              <th class="sortable" data-wp-sort="bu_recipe" style="width:155px;">BU Recipe <span class="sort-indicator"></span></th>
             </tr>
           </thead>
-          <tbody id="extrasTableBody"></tbody>
+          <tbody id="workpaperTableBody"></tbody>
         </table>
       </div>
     </section>
@@ -246,10 +231,6 @@
               <span>Bookmark / TOC Title</span>
               <input id="buBookmarkTitleInput" type="text" maxlength="140" placeholder="e.g. 1. W-2 — Employer">
             </label>
-            <label class="bu-field" style="width:82px;" title="Lower numbers appear earlier in _TA_BU_Detail.pdf (checklist slots default to 10, 20, 30...; extra uploads default to 1000+).">
-              <span>Sort Order</span>
-              <input id="buSortOrderInput" type="number" step="1" min="0" value="10">
-            </label>
           </div>
         </div>
 
@@ -288,7 +269,58 @@
     </div>
   </section>
 
+  <!-- VIEW 4: DEDICATED FULL-TAB MASTER BINDER RECIPE EDITOR -->
+  <section id="binderView" class="bu-workspace hidden" aria-labelledby="binderViewTitle">
+    <div class="bu-workspace-header">
+      <div>
+        <h2 id="binderViewTitle" style="margin:0;font-size:17px;">Master BU Binder Recipe Editor</h2>
+        <div id="binderViewSubhead" class="meta-line"></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span id="binderMetaBadge" class="badge badge-muted">0 Artifacts</span>
+        <button id="binderCloseTabBtn" class="btn btn-sm" type="button">&times; Close Tab</button>
+      </div>
+    </div>
+
+    <div class="bu-workspace-body">
+      <!-- LEFT PANE: LIVE BINDER PDF PREVIEW -->
+      <div class="bu-viewer-pane">
+        <div class="bu-viewer-toolbar">
+          <span style="font-size:12px;font-weight:600;color:#1e293b;">Compiled Binder Preview (<code>_TA_BU_Detail.pdf</code>)</span>
+          <span id="binderPageCountBadge" class="muted" style="font-size:12px;">Loading binder...</span>
+        </div>
+        <div id="binderViewError" class="banner-error hidden" style="margin:8px 10px 0 10px;padding:6px 10px;font-size:12px;"></div>
+        <div class="bu-iframe-wrap">
+          <iframe id="binderPdfIframe" title="Master BU Binder Viewer"></iframe>
+        </div>
+      </div>
+
+      <!-- RIGHT PANE: TOC ORDERING & BINDER NOTE -->
+      <div class="bu-controls-pane">
+        <div class="bu-section">
+          <div class="bu-section-title">TOC / Document Order</div>
+          <div id="binderOrderList" class="binder-order-list"></div>
+        </div>
+
+        <div class="bu-section">
+          <div class="bu-section-title">Binder / TOC Note</div>
+          <label class="bu-field">
+            <textarea id="binderNoteInput" rows="4" maxlength="2000" placeholder="Optional note displayed on the Cover Sheet & Table of Contents..."></textarea>
+          </label>
+        </div>
+
+        <div class="bu-workspace-footer">
+          <button id="binderPreviewBtn" class="btn btn-sm" type="button">Preview Binder</button>
+          <div style="display:flex;gap:8px;">
+            <button id="binderResetBtn" class="btn btn-sm btn-danger" type="button">Reset Order</button>
+            <button id="binderSaveBtn" class="btn btn-sm btn-primary" type="button">Save Binder Recipe</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <div id="toast" class="toast"></div>
-  <script src="/js/uber.js?v=1.3"></script>
+  <script src="/js/uber.js?v=1.5"></script>
 </body>
 </html>

@@ -8,6 +8,14 @@
   const ACTOR_STORAGE_KEY = "ta_uber_actor_initials";
   const BU_SYNC_CHANNEL = "ta_uber_bu_sync";
 
+  const TA_DISPOSITIONS = [
+    "Needs Review",
+    "Include",
+    "Missing / Partial",
+    "Waived / N/A",
+    "Ignore",
+  ];
+
   const state = {
     taxYear: "2026",
     actor: "",
@@ -22,8 +30,11 @@
     totalPages: 1,
     pageSize: "25",
     activeClient: null,
-    slotFilter: "ALL",
-    extraBucketFilter: "ALL",
+    wpSearchQuery: "",
+    taDispositionFilter: "ALL",
+    hideIgnored: false,
+    wpSortCol: "checklist_num",
+    wpSortDir: "asc",
     buEditor: {
       isOpen: false,
       qboId: "",
@@ -37,6 +48,15 @@
       existingRecipeRow: null,
       previewObjectUrl: null,
       activeTab: "original",
+      isArchived: false,
+    },
+    binderEditor: {
+      isOpen: false,
+      qboId: "",
+      taxYear: "",
+      orderedItems: [],
+      binderNote: "",
+      previewObjectUrl: null,
       isArchived: false,
     },
   };
@@ -64,6 +84,19 @@
       .replace(/'/g, "&#39;");
   }
 
+  function normalizeHttpUrl(rawUrl) {
+    const val = String(rawUrl ?? "").trim();
+    if (!val || /[\x00-\x1f\x7f]/.test(val)) return "";
+    try {
+      const parsed = new URL(val);
+      return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname
+        ? val
+        : "";
+    } catch {
+      return "";
+    }
+  }
+
   function formatBucketLabel(bucket) {
     return String(bucket ?? "").replace(/_/g, " / ");
   }
@@ -84,6 +117,14 @@
       path: relPath,
     });
     return `${window.location.pathname}#bu&${params.toString()}`;
+  }
+
+  function buildBinderTabUrl(qboId, taxYear) {
+    const params = new URLSearchParams({
+      client: qboId,
+      year: taxYear,
+    });
+    return `${window.location.pathname}#binder&${params.toString()}`;
   }
 
   function showToast(msg) {
@@ -171,15 +212,16 @@
     return `<span class="badge badge-blocked">${escapeHtml(label)}</span>`;
   }
 
-  function renderSlotStatusBadge(status, isOverride = false) {
+  function renderAiDispositionBadge(disp) {
     const cls =
-      status === "Matched"
+      disp === "Include"
         ? "badge-ready"
-        : status === "Waived_NA" || status === "Partial"
+        : disp === "Partial"
         ? "badge-startable"
+        : disp === "Ignore"
+        ? "badge-muted"
         : "badge-blocked";
-    const suffix = isOverride ? " (Override)" : "";
-    return `<span class="badge ${cls}">${escapeHtml(status + suffix)}</span>`;
+    return `<span class="badge ${cls}">${escapeHtml(disp)}</span>`;
   }
 
   function renderNuggetsHtml(nuggets) {
@@ -192,71 +234,16 @@
           )}</span>`
       )
       .join("");
-    return `<div class="nuggets-row">${pills}</div>`;
-  }
-
-  function renderBuActionButton(itemKey, relPath, buRecipe, isArchived = false) {
-    if (!relPath || relPath.includes(" -> ")) {
-      return "";
-    }
-    const hasRecipe = Boolean(buRecipe);
-    const isStale = hasRecipe && buRecipe.freshness === "STALE_SHA";
-    const isMissing = hasRecipe && buRecipe.freshness === "MISSING_FILE";
-    const isExcluded = hasRecipe && !buRecipe.is_included;
-
-    let btnClass = "btn btn-xs bu-open-btn";
-    let label = "+ BU Detail";
-    if (hasRecipe) {
-      if (isMissing || isStale) {
-        btnClass += " bu-btn-warn";
-        label = isMissing ? "BU: Missing" : "BU: Stale";
-      } else if (isExcluded) {
-        btnClass += " bu-btn-muted";
-        label = "BU: Excluded";
-      } else {
-        btnClass += " bu-btn-active";
-        label = isArchived ? "View BU" : "BU Saved ✓";
-      }
-    } else if (isArchived) {
-      return "";
-    }
-
-    return ` <button type="button" class="${btnClass}" data-item-key="${escapeHtml(
-      itemKey
-    )}" data-rel-path="${escapeHtml(relPath)}" title="Open Backup Detail PDF editor in a new tab">${escapeHtml(
-      label
-    )}</button>`;
-  }
-
-  function renderFileLinksHtml(
-    files,
-    isSuperseded = false,
-    itemKey = "",
-    isArchived = false
-  ) {
-    if (!Array.isArray(files) || files.length === 0) {
-      return '<span class="muted">—</span>';
-    }
-    return files
-      .map((f) => {
-        const label = f.page ? `${f.rel_path} (p. ${f.page})` : f.rel_path;
-        const cls = isSuperseded ? "doc-link superseded-link" : "doc-link";
-        const linkPart = f.sp_url
-          ? `<a class="${cls}" href="${escapeHtml(
-              f.sp_url
-            )}" target="_blank" rel="noopener">${escapeHtml(label)}</a>`
-          : `<span class="${cls}">${escapeHtml(label)}</span>`;
-        const buBtn =
-          !isSuperseded && itemKey
-            ? renderBuActionButton(itemKey, f.rel_path, f.bu_recipe, isArchived)
-            : "";
-        return `${linkPart}${buBtn}`;
-      })
-      .join("<br>");
+    return `
+      <details class="nuggets-details">
+        <summary class="nuggets-summary">Details (${nuggets.length})</summary>
+        <div class="nuggets-row">${pills}</div>
+      </details>
+    `;
   }
 
   // ===========================================================================
-  // SORTING & PAGINATION HELPERS
+  // ROSTER SORTING & PAGINATION HELPERS
   // ===========================================================================
   const READINESS_RANK = {
     Blocked: 1,
@@ -279,13 +266,12 @@
           return READINESS_RANK.Filed_Archived * 1000;
         }
         const rank = READINESS_RANK[row.readiness_tier] ?? 99;
-        // Tie-break Blocked rows by blocker count descending
         const blockers = row.readiness_tier === "Blocked" ? -(row.blocker_count || 0) : 0;
         return rank * 1000 + blockers;
       }
       case "checklist": {
         if (row.readiness_tier === "Not_Scanned" || !row.total_slots) {
-          return null; // Nulls sort to bottom
+          return null;
         }
         return ((row.matched_count || 0) + (row.partial_count || 0) * 0.25) / row.total_slots;
       }
@@ -311,7 +297,6 @@
       const valA = getSortValue(a, state.sortCol);
       const valB = getSortValue(b, state.sortCol);
 
-      // Always keep null/empty values at the bottom regardless of sort direction
       if (valA === null && valB === null) return 0;
       if (valA === null) return 1;
       if (valB === null) return -1;
@@ -326,7 +311,6 @@
         if (cmp !== 0) return cmp * dir;
       }
 
-      // Secondary tie-breaker: client name ascending
       return (a.client_name || "").localeCompare(b.client_name || "");
     });
   }
@@ -349,7 +333,7 @@
       '<tr><td colspan="8" class="muted">Loading client roster...</td></tr>';
 
     try {
-      const data = await apiGet("uberapp_roster.cgi", { tax_year: state.taxYear });
+      const data = await apiGet("uber_api_roster.cgi", { tax_year: state.taxYear });
       state.rosterData = data;
       if (resetPage) {
         state.currentPage = 1;
@@ -406,7 +390,6 @@
     const sorted = sortRosterRows(filtered);
     const totalItems = sorted.length;
 
-    // Pagination calculations
     const isAll = state.pageSize === "ALL";
     const pageSizeNum = isAll ? Math.max(totalItems, 1) : Number(state.pageSize);
     state.totalPages = Math.max(1, Math.ceil(totalItems / pageSizeNum));
@@ -419,7 +402,6 @@
     const endIdx = isAll ? totalItems : Math.min(startIdx + pageSizeNum, totalItems);
     const pageRows = sorted.slice(startIdx, endIdx);
 
-    // Update pagination UI
     $("paginationInfo").textContent =
       totalItems === 0 ? "0 of 0" : `${startIdx + 1}–${endIdx} of ${totalItems}`;
     $("pageIndicator").textContent = `${state.currentPage} / ${state.totalPages}`;
@@ -468,19 +450,19 @@
   }
 
   // ===========================================================================
-  // VIEW 2: SINGLE-CLIENT "UBER VIEW"
+  // VIEW 2: SINGLE-CLIENT MERGED WORKPAPER VIEW
   // ===========================================================================
   async function openClientView(qboId, pushHash = true) {
     showGlobalError("");
     $("buView").classList.add("hidden");
+    $("binderView").classList.add("hidden");
     $("mainContainer").classList.remove("hidden");
     $("taxYearControlWrap").classList.remove("hidden");
     $("rosterView").classList.add("hidden");
     $("clientView").classList.remove("hidden");
     $("clientTitle").textContent = `Loading QBO #${qboId}...`;
-    $("slotsTableBody").innerHTML =
-      '<tr><td colspan="7" class="muted">Loading workpaper details...</td></tr>';
-    $("extrasTableBody").innerHTML = "";
+    $("workpaperTableBody").innerHTML =
+      '<tr><td colspan="8" class="muted">Loading workpaper details...</td></tr>';
 
     if (pushHash) {
       window.location.hash = `client=${encodeURIComponent(qboId)}&year=${encodeURIComponent(
@@ -489,7 +471,7 @@
     }
 
     try {
-      const data = await apiGet("uberapp_client.cgi", {
+      const data = await apiGet("uber_api_client.cgi", {
         qbo_id: qboId,
         tax_year: state.taxYear,
       });
@@ -508,54 +490,18 @@
     loadRoster(false);
   }
 
-  async function openBuBinderPreview() {
+  function openBuBinderEditorTab() {
     const c = state.activeClient;
     if (!c) return;
 
     const buCount = Number((c.workflow || {}).bu_included_count || 0);
     if (buCount <= 0) {
-      showToast("No included Backup Detail (BU) artifacts to preview.");
+      showToast("No included Backup Detail (BU) artifacts to configure.");
       return;
     }
 
-    const btn = $("buBinderCountBadge");
-    if (btn) btn.disabled = true;
-
-    try {
-      const params = new URLSearchParams({
-        qbo_id: String(c.qbo_id),
-        tax_year: String(c.tax_year),
-      });
-      const actor = ($("actorInput").value || "").trim();
-      if (actor) {
-        params.set("actor", actor);
-      }
-
-      const resp = await fetch(`${CGI_BASE}/uberapp_bu_binder.cgi?${params.toString()}`, {
-        cache: "no-store",
-      });
-      const contentType = (resp.headers.get("Content-Type") || "").toLowerCase();
-      if (!resp.ok || !contentType.includes("application/pdf")) {
-        const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP ${resp.status}`);
-      }
-
-      const blob = await resp.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const win = window.open(blobUrl, "_blank", "noopener");
-      if (!win) {
-        URL.revokeObjectURL(blobUrl);
-        showToast("Popup blocked: allow popups to view the BU binder preview.");
-      } else {
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-      }
-    } catch (err) {
-      showToast(`Binder preview failed: ${err.message}`);
-    } finally {
-      if (btn && Number(((state.activeClient || {}).workflow || {}).bu_included_count || 0) > 0) {
-        btn.disabled = false;
-      }
-    }
+    const url = buildBinderTabUrl(c.qbo_id, c.tax_year);
+    const win = window.open(url, "_blank");
   }
 
   function renderClientView() {
@@ -565,19 +511,21 @@
     const wf = c.workflow || {};
     const isArchived = wf.lifecycle_stage === "Filed_Archived";
     const buCount = Number(wf.bu_included_count || 0);
+    const clientLogUrl = normalizeHttpUrl(wf.client_log_url);
+    const clientLogHtml = clientLogUrl
+      ? `<span>&bull;</span><span><a class="doc-link" href="${escapeHtml(
+          clientLogUrl
+        )}" target="_blank" rel="noopener">Client Log</a></span>`
+      : "";
     const syntheticBadge =
       c.checklist_source === "synthetic"
         ? '<span>&bull;</span><span><span class="badge badge-muted">New Client Baseline</span></span>'
         : "";
 
-    $("checklistSectionTitle").textContent =
-      c.checklist_source === "synthetic"
-        ? "Standard Entity Checklist"
-        : "ProConnect Organizer Checklist";
-
     $("clientTitle").textContent = `${c.client_name} (QBO #${c.qbo_id})`;
     $("clientMeta").innerHTML = `
       <span>Folder: <strong>${escapeHtml(c.sp_folder || "Unmapped")}</strong></span>
+      ${clientLogHtml}
       <span>&bull;</span>
       <span>${
         isArchived
@@ -587,6 +535,8 @@
       ${syntheticBadge}
       <span>&bull;</span>
       <span>Last Scanned: ${formatShortDate(wf.last_scanned_at)}</span>
+      <span>&bull;</span>
+      <span>Last OpenAI Scan: ${formatShortDate(wf.last_openai_scan_at)}</span>
       <span>&bull;</span>
       <span>Latest Client File: ${formatShortDate(wf.last_client_upload_at)}</span>
     `;
@@ -599,11 +549,10 @@
       buBadge.disabled = buCount <= 0;
       buBadge.title =
         buCount > 0
-          ? `Preview compiled BU binder (${buCount} included artifact${buCount === 1 ? "" : "s"})`
+          ? `Open Master BU Binder Recipe Editor (${buCount} included artifact${buCount === 1 ? "" : "s"})`
           : "No included Backup Detail (BU) artifacts to preview";
     }
 
-    // Archived lock banner
     const archBanner = $("clientArchivedBanner");
     if (isArchived) {
       const spLink = wf.archived_sp_url
@@ -635,7 +584,6 @@
       $("assignedPreparerInput").value = wf.assigned_preparer || "";
     }
 
-    // Pending refresh banner
     const pendBanner = $("clientPendingBanner");
     if (!isArchived && wf.refresh_pending) {
       pendBanner.innerHTML = `<strong>Pending Update:</strong> Re-scan requested by <strong>${escapeHtml(
@@ -652,7 +600,6 @@
       pendBanner.classList.add("hidden");
     }
 
-    // Error banner
     const errBanner = $("clientErrorBanner");
     if (wf.last_error) {
       errBanner.textContent = `Last Daemon Warning: ${wf.last_error}`;
@@ -663,256 +610,364 @@
 
     $("clientExecSummary").textContent = c.executive_summary || "";
 
-    renderSlotsTable();
-    renderExtrasTable();
+    renderWorkpaperTable();
   }
 
-  function renderSlotsTable() {
+  function flattenClientWorkpaperRows(clientData) {
+    if (!clientData) return [];
+    const rows = [];
+
+    for (const s of clientData.checklist_slots || []) {
+      const ann = s.annotation || {};
+      const slotNum = Number(s.slot_index) + 1;
+      const itemKey = `slot:${s.slot_index}`;
+      const formCat = s.expected_doc_type.trim();
+      const aiDisp = s.ai_disposition;
+      const aiNote = s.notes || "";
+      const taDisp = ann.ta_disposition || "Needs Review";
+      const taNote = ann.ta_note || "";
+      const matchedFiles = Array.isArray(s.matched_files) ? s.matched_files : [];
+
+      if (matchedFiles.length === 0) {
+        rows.push({
+          itemKey,
+          checklistNum: slotNum,
+          formCategory: formCat,
+          relPath: "",
+          spUniqueId: "",
+          displayName: "",
+          sourceLabel: "—",
+          spUrl: "",
+          suggestedFilename: "",
+          aiDisposition: aiDisp,
+          aiNote,
+          minedNuggets: s.mined_nuggets || [],
+          taDisposition: taDisp,
+          taNote,
+          buIncluded: Boolean(ann.bu_included),
+          buRecipe: null,
+          canHaveBu: false,
+        });
+      } else {
+        for (const mf of matchedFiles) {
+          const rp = mf.rel_path || "";
+          const label = mf.page ? `${rp} (p. ${mf.page})` : rp;
+          const fileBuIncluded =
+            mf.bu_recipe && mf.bu_recipe.is_included !== undefined
+              ? Boolean(mf.bu_recipe.is_included)
+              : Boolean(ann.bu_included);
+          rows.push({
+            itemKey,
+            checklistNum: slotNum,
+            formCategory: formCat,
+            relPath: rp,
+            spUniqueId: mf.sp_unique_id || "",
+            displayName: (mf.display_name || "").trim(),
+            sourceLabel: label,
+            spUrl: mf.sp_url || "",
+            suggestedFilename: s.suggested_filename || "",
+            aiDisposition: aiDisp,
+            aiNote,
+            minedNuggets: s.mined_nuggets || [],
+            taDisposition: taDisp,
+            taNote,
+            buIncluded: fileBuIncluded,
+            buRecipe: mf.bu_recipe || null,
+            canHaveBu: Boolean(rp && !rp.includes(" -> ")),
+          });
+        }
+      }
+    }
+
+    for (const ex of clientData.extra_uploads || []) {
+      const ann = ex.annotation || {};
+      const rp = ex.file_path || "";
+      const itemKey = buildExtraItemKey(rp, ex.page);
+      const label = ex.page ? `${rp} (p. ${ex.page})` : rp;
+      const fileBuIncluded =
+        ex.bu_recipe && ex.bu_recipe.is_included !== undefined
+          ? Boolean(ex.bu_recipe.is_included)
+          : Boolean(ann.bu_included);
+      rows.push({
+        itemKey,
+        checklistNum: null,
+        formCategory: formatBucketLabel(ex.preparer_bucket),
+        relPath: rp,
+        spUniqueId: ex.sp_unique_id || "",
+        displayName: (ex.display_name || "").trim(),
+        sourceLabel: label,
+        spUrl: ex.sp_url || "",
+        suggestedFilename: ex.suggested_filename || "",
+        aiDisposition: ex.ai_disposition,
+        aiNote: ex.detected_summary || "",
+        minedNuggets: ex.mined_nuggets || [],
+        taDisposition: ann.ta_disposition || "Needs Review",
+        taNote: ann.ta_note || "",
+        buIncluded: fileBuIncluded,
+        buRecipe: ex.bu_recipe || null,
+        canHaveBu: Boolean(rp && !rp.includes(" -> ")),
+      });
+    }
+
+    return rows;
+  }
+
+  function getWorkpaperSortValue(row, col) {
+    switch (col) {
+      case "checklist_num":
+        return row.checklistNum == null ? null : Number(row.checklistNum);
+      case "form_category":
+        return (row.formCategory || "").toLowerCase();
+      case "source_file":
+        return row.relPath ? (row.displayName || row.sourceLabel || "").toLowerCase() : null;
+      case "ai_disposition":
+        return (row.aiDisposition || "").toLowerCase();
+      case "ai_note":
+        return (row.aiNote || "").toLowerCase();
+      case "ta_disposition":
+        return (row.taDisposition || "Needs Review").toLowerCase();
+      case "bu_recipe":
+        return row.buIncluded ? 1 : 0;
+      default:
+        return "";
+    }
+  }
+
+  function sortWorkpaperRows(rows) {
+    const dir = state.wpSortDir === "desc" ? -1 : 1;
+    return [...rows].sort((a, b) => {
+      const valA = getWorkpaperSortValue(a, state.wpSortCol);
+      const valB = getWorkpaperSortValue(b, state.wpSortCol);
+
+      if (valA === null && valB === null) return 0;
+      if (valA === null) return 1;
+      if (valB === null) return -1;
+
+      if (typeof valA === "number" && typeof valB === "number") {
+        if (valA !== valB) return (valA - valB) * dir;
+      } else {
+        const cmp = String(valA).localeCompare(String(valB), undefined, {
+          numeric: true,
+          sensitivity: "base",
+        });
+        if (cmp !== 0) return cmp * dir;
+      }
+
+      const numA = a.checklistNum ?? 999999;
+      const numB = b.checklistNum ?? 999999;
+      if (numA !== numB) return numA - numB;
+      return (a.sourceLabel || "").localeCompare(b.sourceLabel || "");
+    });
+  }
+
+  function updateWorkpaperSortHeaders() {
+    document.querySelectorAll("#workpaperTable th.sortable").forEach((th) => {
+      th.classList.remove("sort-asc", "sort-desc");
+      if (th.dataset.wpSort === state.wpSortCol) {
+        th.classList.add(state.wpSortDir === "desc" ? "sort-desc" : "sort-asc");
+      }
+    });
+  }
+
+  function renderSourceFileCell(row, isArchived = false) {
+    if (!row.relPath) {
+      return '<span class="muted">—</span>';
+    }
+
+    const hasAlias = Boolean(row.displayName);
+    const linkText = hasAlias ? row.displayName : row.sourceLabel;
+    const linkTitle = hasAlias ? `Original SharePoint file: ${row.sourceLabel}` : "";
+    const titleAttr = linkTitle ? ` title="${escapeHtml(linkTitle)}"` : "";
+
+    const linkHtml = row.spUrl
+      ? `<a class="doc-link" href="${escapeHtml(
+          row.spUrl
+        )}" target="_blank" rel="noopener"${titleAttr}>${escapeHtml(linkText)}</a>`
+      : `<span class="doc-link"${titleAttr}>${escapeHtml(linkText)}</span>`;
+
+    if (isArchived || !row.spUniqueId) {
+      return linkHtml;
+    }
+
+    const currentBase = row.relPath.split("/").pop() || "";
+    const suggested = (row.suggestedFilename || "").trim();
+    const hasSuggestion = Boolean(
+      suggested &&
+        suggested.toLowerCase() !== currentBase.toLowerCase() &&
+        !row.relPath.includes(" -> ")
+    );
+
+    if (hasAlias) {
+      const editBtn = `<button type="button" class="btn btn-xs alias-edit-btn" data-sp-unique-id="${escapeHtml(
+        row.spUniqueId
+      )}" data-display-name="${escapeHtml(
+        row.displayName
+      )}" title="Edit virtual display name">Edit</button>`;
+      const clearBtn = `<button type="button" class="btn btn-xs btn-danger alias-clear-btn" data-sp-unique-id="${escapeHtml(
+        row.spUniqueId
+      )}" title="Reset to original SharePoint filename">&times;</button>`;
+
+      return `
+        <div class="alias-cell-row">
+          ${linkHtml}
+          <span class="alias-actions">${editBtn}${clearBtn}</span>
+        </div>
+      `;
+    }
+
+    if (hasSuggestion) {
+      return `
+        <div class="alias-cell-row">${linkHtml}</div>
+        <div class="suggested-name-row">
+          <span class="suggested-name-code">${escapeHtml(suggested)}</span>
+          <button type="button" class="btn btn-xs btn-rename-sp alias-use-btn" data-sp-unique-id="${escapeHtml(
+            row.spUniqueId
+          )}" data-suggested-name="${escapeHtml(
+            suggested
+          )}" title="Use this as the virtual display name in the portal">Use Name</button>
+        </div>
+      `;
+    }
+
+    const renameBtn = `<button type="button" class="btn btn-xs alias-edit-btn" data-sp-unique-id="${escapeHtml(
+      row.spUniqueId
+    )}" data-display-name="${escapeHtml(
+      currentBase
+    )}" title="Set a virtual display name in the portal">Rename</button>`;
+
+    return `
+      <div class="alias-cell-row">
+        ${linkHtml}
+        <span class="alias-actions">${renameBtn}</span>
+      </div>
+    `;
+  }
+
+  function renderTaDispositionCell(row, isArchived) {
+    if (isArchived) {
+      return `<span class="badge badge-muted">${escapeHtml(row.taDisposition || "Needs Review")}</span>`;
+    }
+    const opts = TA_DISPOSITIONS.map(
+      (opt) =>
+        `<option value="${escapeHtml(opt)}" ${
+          row.taDisposition === opt ? "selected" : ""
+        }>${escapeHtml(opt)}</option>`
+    ).join("");
+    return `<select class="cell-select ta-disposition-select" data-item-key="${escapeHtml(
+      row.itemKey
+    )}">${opts}</select>`;
+  }
+
+  function renderTaNoteCell(row, isArchived) {
+    if (isArchived) {
+      return row.taNote
+        ? `<span style="white-space:pre-wrap;">${escapeHtml(row.taNote)}</span>`
+        : '<span class="muted">—</span>';
+    }
+    return `<textarea class="cell-input ta-note-input" rows="2" data-item-key="${escapeHtml(
+      row.itemKey
+    )}" data-orig-note="${escapeHtml(row.taNote || "")}" placeholder="Add TA note..." style="width:100%;min-width:140px;resize:vertical;font-family:inherit;font-size:inherit;box-sizing:border-box;">${escapeHtml(
+      row.taNote || ""
+    )}</textarea>`;
+  }
+
+  function renderBuRecipeCell(row, isArchived) {
+    if (!row.canHaveBu || isArchived) {
+      return row.buRecipe && row.buRecipe.is_included
+        ? '<span class="badge badge-ready">BU ✓</span>'
+        : '<span class="muted">—</span>';
+    }
+
+    const hasRecipe = Boolean(row.buRecipe);
+    if (!hasRecipe) {
+      return `<button type="button" class="btn btn-xs bu-open-btn bu-btn-muted" data-item-key="${escapeHtml(
+        row.itemKey
+      )}" data-rel-path="${escapeHtml(
+        row.relPath
+      )}" title="Add to Backup Detail binder & open recipe editor">+ Add to BU</button>`;
+    }
+
+    const isStale = row.buRecipe.freshness === "STALE_SHA";
+    const isMissing = row.buRecipe.freshness === "MISSING_FILE";
+    let btnClass = "btn btn-xs bu-open-btn";
+    let btnLabel = "BU ✓";
+    if (isMissing || isStale) {
+      btnClass += " bu-btn-warn";
+      btnLabel = isMissing ? "BU: Missing" : "BU: Stale";
+    } else {
+      btnClass += " bu-btn-active";
+    }
+
+    const openBtn = `<button type="button" class="${btnClass}" data-item-key="${escapeHtml(
+      row.itemKey
+    )}" data-rel-path="${escapeHtml(
+      row.relPath
+    )}" title="Edit Backup Detail recipe">${escapeHtml(btnLabel)}</button>`;
+
+    const discardBtn = `<button type="button" class="btn btn-xs btn-danger bu-discard-btn" data-item-key="${escapeHtml(
+      row.itemKey
+    )}" data-rel-path="${escapeHtml(
+      row.relPath
+    )}" title="Discard Backup Detail recipe">&times;</button>`;
+
+    return `<div style="display:flex;align-items:center;gap:4px;flex-wrap:nowrap;">${openBtn}${discardBtn}</div>`;
+  }
+
+  function renderWorkpaperTable() {
     const c = state.activeClient;
     if (!c) return;
     const isArchived = (c.workflow || {}).lifecycle_stage === "Filed_Archived";
-    const allSlots = c.checklist_slots || [];
-    $("slotCountLabel").textContent = allSlots.length;
 
-    const filtered = allSlots.filter((s) => {
-      const ann = s.annotation || {};
-      if (state.slotFilter === "OPEN") {
-        return !["Matched", "Waived_NA"].includes(s.effective_status);
+    updateWorkpaperSortHeaders();
+
+    const allRows = flattenClientWorkpaperRows(c);
+    $("workpaperCountLabel").textContent = allRows.length;
+
+    const q = state.wpSearchQuery.trim().toLowerCase();
+    const filtered = allRows.filter((row) => {
+      if (state.hideIgnored && (row.taDisposition === "Ignore" || (row.taDisposition === "Needs Review" && row.aiDisposition === "Ignore"))) {
+        return false;
       }
-      if (state.slotFilter === "UNVERIFIED") {
-        return !ann.is_verified;
+      if (state.taDispositionFilter !== "ALL" && row.taDisposition !== state.taDispositionFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = `${row.checklistNum ?? ""} ${row.formCategory} ${row.displayName} ${row.sourceLabel} ${
+          row.suggestedFilename
+        } ${row.aiDisposition} ${row.aiNote} ${row.taDisposition} ${row.taNote}`.toLowerCase();
+        if (!hay.includes(q)) return false;
       }
       return true;
     });
 
-    if (filtered.length === 0) {
-      $("slotsTableBody").innerHTML =
-        '<tr><td colspan="7" class="muted">No checklist items match this filter.</td></tr>';
+    const sorted = sortWorkpaperRows(filtered);
+
+    if (sorted.length === 0) {
+      $("workpaperTableBody").innerHTML =
+        '<tr><td colspan="8" class="muted">No workpaper rows match the active filters.</td></tr>';
       return;
     }
 
-    $("slotsTableBody").innerHTML = filtered
-      .map((s) => {
-        const ann = s.annotation || {};
-        const isManualPromoted =
-          s.origin === "manual_promoted" && Boolean(s.promoted_from_path);
-        const isAutoPromoted =
-          s.origin === "auto_promoted" && Boolean(s.promoted_from_path);
-        const promotedPage =
-          Array.isArray(s.matched_files) && s.matched_files[0]
-            ? s.matched_files[0].page
-            : null;
-        const itemKey =
-          isManualPromoted || isAutoPromoted
-            ? buildExtraItemKey(s.promoted_from_path, promotedPage)
-            : `slot:${s.slot_index}`;
-        const isOverride =
-          !isManualPromoted &&
-          Boolean(ann.manual_status && ann.manual_status !== s.ai_status);
-
-        const originTag =
-          s.origin === "auto_promoted"
-            ? '<div style="margin-top:4px;"><span class="badge badge-muted">Auto-Detected</span></div>'
-            : isManualPromoted
-            ? '<div style="margin-top:4px;"><span class="badge badge-startable">Promoted</span></div>'
-            : "";
-
-        const blockerTag =
-          s.blocker_severity === "Hard_Blocker" &&
-          !["Matched", "Waived_NA"].includes(s.effective_status)
-            ? '<div style="margin-top:4px;"><span class="badge badge-blocked">Hard Blocker</span></div>'
-            : "";
-
-        const supersededHtml =
-          Array.isArray(s.superseded_files) && s.superseded_files.length > 0
-            ? `<div class="superseded-box"><strong>Superseded:</strong><br>${renderFileLinksHtml(
-                s.superseded_files,
-                true
-              )}</div>`
-            : "";
-
-        const prepNoteDisplay = ann.preparer_note
-          ? `<div class="prep-note-box"><strong>${escapeHtml(
-              ann.updated_by || "Preparer"
-            )}:</strong> ${escapeHtml(ann.preparer_note)}</div>`
-          : "";
-
-        const primaryControlHtml = isManualPromoted
-          ? `<button class="btn btn-sm demote-extra-btn" data-item-key="${escapeHtml(
-              itemKey
-            )}" data-file-path="${escapeHtml(
-              s.promoted_from_path
-            )}" type="button">Remove from Checklist</button>`
-          : `<select class="slot-override-select" data-item-key="${escapeHtml(itemKey)}" style="font-size:11px;padding:3px 6px;">
-              <option value="">AI Status (${escapeHtml(s.ai_status)})</option>
-              <option value="Matched" ${ann.manual_status === "Matched" ? "selected" : ""}>Override: Matched</option>
-              <option value="Waived_NA" ${ann.manual_status === "Waived_NA" ? "selected" : ""}>Override: Waived / N/A</option>
-              <option value="Partial" ${ann.manual_status === "Partial" ? "selected" : ""}>Override: Partial</option>
-              <option value="Missing" ${ann.manual_status === "Missing" ? "selected" : ""}>Override: Missing</option>
-            </select>`;
-
-        const controlsHtml = isArchived
-          ? ""
-          : `
-            <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;" class="no-print">
-              ${primaryControlHtml}
-              <button class="btn btn-sm toggle-note-btn" data-item-key="${escapeHtml(
-                itemKey
-              )}" type="button">${ann.preparer_note ? "Edit Note" : "+ Note"}</button>
-            </div>
-            <div class="inline-note-editor hidden no-print">
-              <textarea placeholder="Enter preparer workpaper note...">${escapeHtml(
-                ann.preparer_note || ""
-              )}</textarea>
-              <div>
-                <button class="btn btn-sm btn-primary save-note-btn" data-item-key="${escapeHtml(
-                  itemKey
-                )}" type="button">Save Note</button>
-              </div>
-            </div>
-          `;
-
-        const verifiedCell = isArchived
-          ? ann.is_verified
-            ? `<span class="badge badge-ready">✓ ${escapeHtml(ann.updated_by || "")}</span>`
-            : '<span class="muted">—</span>'
-          : `
-            <label style="cursor:pointer;display:flex;align-items:center;gap:4px;">
-              <input type="checkbox" class="verify-checkbox" data-item-key="${escapeHtml(
-                itemKey
-              )}" ${ann.is_verified ? "checked" : ""}>
-              <span style="font-size:11px;">${
-                ann.is_verified ? escapeHtml(ann.updated_by || "Done") : "Verify"
-              }</span>
-            </label>
-          `;
+    $("workpaperTableBody").innerHTML = sorted
+      .map((row) => {
+        const chkCell =
+          row.checklistNum != null
+            ? `<strong>#${row.checklistNum}</strong>`
+            : '<span class="muted">—</span>';
 
         return `
-          <tr class="${ann.is_verified ? "row-verified" : ""}">
-            <td>${Number(s.slot_index) + 1}</td>
+          <tr>
+            <td style="text-align:center;white-space:nowrap;">${chkCell}</td>
+            <td><span class="doc-type-tag">${escapeHtml(row.formCategory)}</span></td>
+            <td>${renderSourceFileCell(row, isArchived)}</td>
+            <td>${renderAiDispositionBadge(row.aiDisposition)}</td>
             <td>
-              <span class="doc-type-tag">${escapeHtml(s.expected_doc_type)}</span>
-              ${originTag}
+              <div style="font-size:12px;">${escapeHtml(row.aiNote)}</div>
+              ${renderNuggetsHtml(row.minedNuggets)}
             </td>
-            <td>
-              <div>${escapeHtml(s.checklist_text)}</div>
-              ${renderNuggetsHtml(s.mined_nuggets)}
-            </td>
-            <td>
-              ${renderSlotStatusBadge(s.effective_status, isOverride)}
-              ${blockerTag}
-            </td>
-            <td>
-              ${renderFileLinksHtml(s.matched_files, false, itemKey, isArchived)}
-              ${supersededHtml}
-            </td>
-            <td>
-              <div style="font-size:12px;">${escapeHtml(s.notes)}</div>
-              ${prepNoteDisplay}
-              ${controlsHtml}
-            </td>
-            <td>${verifiedCell}</td>
-          </tr>
-        `;
-      })
-      .join("");
-  }
-
-  function renderExtrasTable() {
-    const c = state.activeClient;
-    if (!c) return;
-    const isArchived = (c.workflow || {}).lifecycle_stage === "Filed_Archived";
-    const allExtras = c.extra_uploads || [];
-    $("extraCountLabel").textContent = allExtras.length;
-
-    const filtered = allExtras.filter((ex) => {
-      if (state.extraBucketFilter === "ALL") return true;
-      return ex.preparer_bucket === state.extraBucketFilter;
-    });
-
-    if (filtered.length === 0) {
-      $("extrasTableBody").innerHTML =
-        '<tr><td colspan="4" class="muted">No additional files in this category.</td></tr>';
-      return;
-    }
-
-    $("extrasTableBody").innerHTML = filtered
-      .map((ex) => {
-        const ann = ex.annotation || {};
-        const itemKey = buildExtraItemKey(ex.file_path, ex.page);
-        const fileLabel = ex.page ? `${ex.file_path} (p. ${ex.page})` : ex.file_path;
-        const fileLink = ex.sp_url
-          ? `<a class="doc-link" href="${escapeHtml(
-              ex.sp_url
-            )}" target="_blank" rel="noopener">${escapeHtml(fileLabel)}</a>`
-          : escapeHtml(fileLabel);
-
-        const flagHtml = ex.flag
-          ? `<div style="margin-top:4px;"><span class="badge badge-blocked">${escapeHtml(
-              ex.flag
-            )}</span></div>`
-          : "";
-
-        const prepNoteDisplay = ann.preparer_note
-          ? `<div class="prep-note-box"><strong>${escapeHtml(
-              ann.updated_by || "Preparer"
-            )}:</strong> ${escapeHtml(ann.preparer_note)}</div>`
-          : "";
-
-        const noteControls = isArchived
-          ? ""
-          : `
-            <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;" class="no-print">
-              <button class="btn btn-sm promote-extra-btn" data-item-key="${escapeHtml(
-                itemKey
-              )}" data-file-path="${escapeHtml(
-                ex.file_path
-              )}" type="button">+ Promote to Checklist</button>
-              <button class="btn btn-sm toggle-note-btn" data-item-key="${escapeHtml(
-                itemKey
-              )}" type="button">${ann.preparer_note ? "Edit Note" : "+ Note"}</button>
-            </div>
-            <div class="inline-note-editor hidden no-print">
-              <textarea placeholder="Enter preparer note for this upload...">${escapeHtml(
-                ann.preparer_note || ""
-              )}</textarea>
-              <div>
-                <button class="btn btn-sm btn-primary save-note-btn" data-item-key="${escapeHtml(
-                  itemKey
-                )}" type="button">Save Note</button>
-              </div>
-            </div>
-          `;
-
-        const reviewedCell = isArchived
-          ? ann.is_verified
-            ? `<span class="badge badge-ready">✓ ${escapeHtml(ann.updated_by || "")}</span>`
-            : '<span class="muted">—</span>'
-          : `
-            <label style="cursor:pointer;display:flex;align-items:center;gap:4px;">
-              <input type="checkbox" class="verify-checkbox" data-item-key="${escapeHtml(
-                itemKey
-              )}" ${ann.is_verified ? "checked" : ""}>
-              <span style="font-size:11px;">${
-                ann.is_verified ? escapeHtml(ann.updated_by || "Done") : "Review"
-              }</span>
-            </label>
-          `;
-
-        return `
-          <tr class="${ann.is_verified ? "row-verified" : ""}">
-            <td>
-              <span class="doc-type-tag">${escapeHtml(formatBucketLabel(ex.preparer_bucket))}</span>
-              ${flagHtml}
-            </td>
-            <td>${fileLink}</td>
-            <td>
-              <div>${escapeHtml(ex.detected_summary)}</div>
-              ${renderNuggetsHtml(ex.mined_nuggets)}
-              ${prepNoteDisplay}
-              ${noteControls}
-            </td>
-            <td>${reviewedCell}</td>
+            <td>${renderTaDispositionCell(row, isArchived)}</td>
+            <td>${renderTaNoteCell(row, isArchived)}</td>
+            <td>${renderBuRecipeCell(row, isArchived)}</td>
           </tr>
         `;
       })
@@ -955,24 +1010,14 @@
     if (!clientData) return null;
 
     for (const s of clientData.checklist_slots || []) {
-      const isPromoted =
-        (s.origin === "manual_promoted" || s.origin === "auto_promoted") &&
-        Boolean(s.promoted_from_path);
-      const promotedPage =
-        Array.isArray(s.matched_files) && s.matched_files[0]
-          ? s.matched_files[0].page
-          : null;
-      const slotKey = isPromoted
-        ? buildExtraItemKey(s.promoted_from_path, promotedPage)
-        : `slot:${s.slot_index}`;
-
-      if (slotKey === itemKey || `slot:${s.slot_index}` === itemKey) {
+      const slotKey = `slot:${s.slot_index}`;
+      if (slotKey === itemKey) {
         const mf =
           (s.matched_files || []).find((f) => f.rel_path === relPath) ||
           (s.matched_files || [])[0] ||
           {};
         const docType = String(s.expected_doc_type || "").toUpperCase();
-        const fileStem = relPath.split("/").pop().replace(/\.[^.]+$/, "");
+        const displayStem = (mf.display_name || relPath.split("/").pop()).replace(/\.[^.]+$/, "");
         return {
           itemKey,
           relPath,
@@ -981,11 +1026,10 @@
           sha256: mf.sha256 || "",
           checklistLabel: docType
             ? `${docType}: ${s.checklist_text || ""}`
-            : s.checklist_text || fileStem,
+            : s.checklist_text || displayStem,
           defaultBookmarkTitle: `${Number(s.slot_index) + 1}. ${
             docType || "Doc"
-          } — ${fileStem}`,
-          defaultSortOrder: (Number(s.slot_index) + 1) * 10,
+          } — ${displayStem}`,
           minedNuggets: s.mined_nuggets || [],
           existingRecipeRow: mf.bu_recipe || null,
         };
@@ -995,16 +1039,15 @@
     for (const ex of clientData.extra_uploads || []) {
       const exKey = buildExtraItemKey(ex.file_path, ex.page);
       if (exKey === itemKey && ex.file_path === relPath) {
-        const fileStem = relPath.split("/").pop().replace(/\.[^.]+$/, "");
+        const displayStem = (ex.display_name || relPath.split("/").pop()).replace(/\.[^.]+$/, "");
         return {
           itemKey,
           relPath,
           page: ex.page || null,
           spUniqueId: ex.sp_unique_id || "",
           sha256: ex.sha256 || "",
-          checklistLabel: ex.detected_summary || fileStem,
-          defaultBookmarkTitle: fileStem,
-          defaultSortOrder: 1000,
+          checklistLabel: ex.detected_summary || displayStem,
+          defaultBookmarkTitle: displayStem,
           minedNuggets: ex.mined_nuggets || [],
           existingRecipeRow: ex.bu_recipe || null,
         };
@@ -1126,7 +1169,7 @@
     if (ed.spUniqueId) params.set("sp_unique_id", ed.spUniqueId);
     if (ed.sha256) params.set("sha256", ed.sha256);
 
-    $("buPdfIframe").src = `${CGI_BASE}/uberapp_file_stream.cgi?${params.toString()}`;
+    $("buPdfIframe").src = `${CGI_BASE}/uber_api_file_stream.cgi?${params.toString()}`;
     $("buPageCountBadge").textContent = "Viewing original source";
   }
 
@@ -1142,7 +1185,7 @@
 
     try {
       const recipe = _collectRecipeFromForm();
-      const resp = await fetch(`${CGI_BASE}/uberapp_bu_preview.cgi`, {
+      const resp = await fetch(`${CGI_BASE}/uber_api_bu_preview.cgi`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1187,6 +1230,7 @@
 
   async function openBuTabPage(qboId, taxYear, itemKey, relPath) {
     $("mainContainer").classList.add("hidden");
+    $("binderView").classList.add("hidden");
     $("taxYearControlWrap").classList.add("hidden");
     $("buView").classList.remove("hidden");
     _setBuViewError("");
@@ -1198,7 +1242,7 @@
     $("buViewSubhead").textContent = "Loading document metadata...";
 
     try {
-      const clientData = await apiGet("uberapp_client.cgi", {
+      const clientData = await apiGet("uber_api_client.cgi", {
         qbo_id: qboId,
         tax_year: taxYear,
       });
@@ -1248,9 +1292,6 @@
       $("buBookmarkTitleInput").value = existingRow
         ? existingRow.bookmark_title || target.defaultBookmarkTitle
         : target.defaultBookmarkTitle;
-      $("buSortOrderInput").value = existingRow
-        ? Number(existingRow.sort_order ?? target.defaultSortOrder)
-        : target.defaultSortOrder;
 
       $("buPagesInput").value = savedRecipe
         ? savedRecipe.pages || ""
@@ -1272,7 +1313,6 @@
 
       _renderStickyNoteRows((savedRecipe && savedRecipe.sticky_notes) || []);
 
-      // Toggle read-only vs editable controls
       document
         .querySelectorAll(
           "#buView .bu-controls-pane input, #buView .bu-controls-pane select, #buView .bu-controls-pane textarea, #buAddStickyNoteBtn"
@@ -1299,7 +1339,6 @@
     state.buEditor.isOpen = false;
     $("buPdfIframe").src = "about:blank";
     window.close();
-    // Fallback if browser blocks window.close() on direct navigation
     if (qboId) {
       state.taxYear = taxYear || state.taxYear;
       $("taxYearSelect").value = state.taxYear;
@@ -1308,11 +1347,11 @@
     }
   }
 
-  function _notifyParentClientTab(qboId, taxYear) {
+  function _notifyParentClientTab(qboId, taxYear, type = "bu_updated") {
     if (buChannel) {
       try {
         buChannel.postMessage({
-          type: "bu_updated",
+          type,
           qbo_id: String(qboId),
           tax_year: String(taxYear),
         });
@@ -1332,7 +1371,7 @@
 
     try {
       const recipe = _collectRecipeFromForm();
-      await apiPost("uberapp_bu_save.cgi", {
+      await apiPost("uber_api_bu_save.cgi", {
         action: "upsert",
         qbo_id: ed.qboId,
         tax_year: ed.taxYear,
@@ -1340,7 +1379,6 @@
         rel_path: ed.relPath,
         actor,
         bookmark_title: ($("buBookmarkTitleInput").value || "").trim(),
-        sort_order: Number($("buSortOrderInput").value || 10),
         is_included: $("buIncludeCheckbox").checked ? 1 : 0,
         source_sha256: ed.sha256,
         source_sp_unique_id: ed.spUniqueId,
@@ -1349,7 +1387,7 @@
       ed.existingRecipeRow = { recipe };
       $("buDeleteBtn").classList.remove("hidden");
       showToast("Saved Backup Detail (BU) recipe.");
-      _notifyParentClientTab(ed.qboId, ed.taxYear);
+      _notifyParentClientTab(ed.qboId, ed.taxYear, "bu_updated");
     } catch (err) {
       _setBuViewError(`Save failed: ${err.message}`);
     } finally {
@@ -1371,7 +1409,7 @@
     $("buDeleteBtn").disabled = true;
 
     try {
-      await apiPost("uberapp_bu_save.cgi", {
+      await apiPost("uber_api_bu_save.cgi", {
         action: "delete",
         qbo_id: ed.qboId,
         tax_year: ed.taxYear,
@@ -1382,7 +1420,7 @@
       ed.existingRecipeRow = null;
       $("buDeleteBtn").classList.add("hidden");
       showToast("Removed Backup Detail recipe.");
-      _notifyParentClientTab(ed.qboId, ed.taxYear);
+      _notifyParentClientTab(ed.qboId, ed.taxYear, "bu_updated");
       loadOriginalSourceIntoIframe();
     } catch (err) {
       _setBuViewError(`Delete failed: ${err.message}`);
@@ -1392,14 +1430,274 @@
   }
 
   // ===========================================================================
-  // MUTATION HANDLERS (ANNOTATE, PROMOTE/DEMOTE, REFRESH, ARCHIVE)
+  // DEDICATED TAB MASTER BINDER RECIPE EDITOR
   // ===========================================================================
-  async function saveItemAnnotation(itemKey, patchObj, successMsg = "Saved workpaper annotation.") {
+  function _revokeBinderPreviewUrl() {
+    if (state.binderEditor.previewObjectUrl) {
+      URL.revokeObjectURL(state.binderEditor.previewObjectUrl);
+      state.binderEditor.previewObjectUrl = null;
+    }
+  }
+
+  function _setBinderViewError(msg) {
+    const el = $("binderViewError");
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function _reconcileBinderOrder(clientData, savedOrder) {
+    const includedRows = (clientData.bu_recipes || []).filter((r) => Boolean(r.is_included));
+    const byPair = new Map();
+    includedRows.forEach((r) => {
+      byPair.set(`${r.item_key}|||${r.rel_path}`, r);
+    });
+
+    const ordered = [];
+    const seen = new Set();
+
+    (Array.isArray(savedOrder) ? savedOrder : []).forEach((entry) => {
+      if (!entry) return;
+      const key = `${entry.item_key || ""}|||${entry.rel_path || ""}`;
+      if (byPair.has(key) && !seen.has(key)) {
+        seen.add(key);
+        const rec = byPair.get(key);
+        ordered.push({
+          item_key: rec.item_key,
+          rel_path: rec.rel_path,
+          bookmark_title: rec.bookmark_title || rec.rel_path.split("/").pop() || rec.rel_path,
+          freshness: rec.freshness || "CURRENT",
+        });
+      }
+    });
+
+    includedRows.forEach((rec) => {
+      const key = `${rec.item_key}|||${rec.rel_path}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        ordered.push({
+          item_key: rec.item_key,
+          rel_path: rec.rel_path,
+          bookmark_title: rec.bookmark_title || rec.rel_path.split("/").pop() || rec.rel_path,
+          freshness: rec.freshness || "CURRENT",
+        });
+      }
+    });
+
+    return ordered;
+  }
+
+  function _renderBinderOrderList() {
+    const listEl = $("binderOrderList");
+    const items = state.binderEditor.orderedItems || [];
+    const isArchived = state.binderEditor.isArchived;
+
+    $("binderMetaBadge").textContent = `${items.length} Artifact${items.length === 1 ? "" : "s"}`;
+
+    if (items.length === 0) {
+      listEl.innerHTML = '<div class="muted" style="font-size:12px;">No included BU recipes.</div>';
+      return;
+    }
+
+    listEl.innerHTML = items
+      .map(
+        (item, idx) => `
+        <div class="binder-order-row" data-idx="${idx}">
+          <span class="binder-order-idx">${idx + 1}.</span>
+          <div class="binder-order-meta" title="${escapeHtml(item.rel_path)}">
+            <div class="binder-order-title">${escapeHtml(item.bookmark_title)}</div>
+            <div class="binder-order-sub">${escapeHtml(item.rel_path)}</div>
+          </div>
+          <div class="binder-order-actions">
+            <button type="button" class="btn btn-xs binder-move-up" data-idx="${idx}" ${
+          isArchived || idx === 0 ? "disabled" : ""
+        } title="Move up">&uarr;</button>
+            <button type="button" class="btn btn-xs binder-move-down" data-idx="${idx}" ${
+          isArchived || idx === items.length - 1 ? "disabled" : ""
+        } title="Move down">&darr;</button>
+          </div>
+        </div>
+      `
+      )
+      .join("");
+  }
+
+  function moveBinderItem(idx, delta) {
+    const items = state.binderEditor.orderedItems;
+    const nextIdx = idx + delta;
+    if (idx < 0 || idx >= items.length || nextIdx < 0 || nextIdx >= items.length) return;
+    const [moved] = items.splice(idx, 1);
+    items.splice(nextIdx, 0, moved);
+    _renderBinderOrderList();
+  }
+
+  function resetBinderOrder() {
+    if (!state.activeClient) return;
+    state.binderEditor.orderedItems = _reconcileBinderOrder(state.activeClient, []);
+    _renderBinderOrderList();
+    showToast("Reset order to default key/path order (unsaved).");
+  }
+
+  async function runBinderPreview() {
+    const ed = state.binderEditor;
+    if (!ed.qboId || !ed.taxYear) return;
+
+    _setBinderViewError("");
+    $("binderPageCountBadge").textContent = "Compiling binder preview...";
+    $("binderPreviewBtn").disabled = true;
+
+    try {
+      const orderedPayload = (ed.orderedItems || []).map((item) => ({
+        item_key: item.item_key,
+        rel_path: item.rel_path,
+      }));
+      const binderNote = ($("binderNoteInput").value || "").trim();
+
+      const resp = await fetch(`${CGI_BASE}/uber_api_bu_binder.cgi`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          qbo_id: ed.qboId,
+          tax_year: ed.taxYear,
+          actor: ($("actorInput").value || "").trim() || "Preview",
+          ordered_items: orderedPayload,
+          binder_note: binderNote,
+        }),
+      });
+
+      const contentType = (resp.headers.get("Content-Type") || "").toLowerCase();
+      if (!resp.ok || !contentType.includes("application/pdf")) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${resp.status}`);
+      }
+
+      const recCount = resp.headers.get("X-BU-Recipe-Count") || "?";
+      const totalPages = resp.headers.get("X-BU-Total-Pages") || "?";
+
+      const blob = await resp.blob();
+      _revokeBinderPreviewUrl();
+      ed.previewObjectUrl = URL.createObjectURL(blob);
+      $("binderPdfIframe").src = ed.previewObjectUrl;
+      $("binderPageCountBadge").textContent = `${recCount} item(s) • ${totalPages} page(s)`;
+    } catch (err) {
+      _setBinderViewError(`Binder preview failed: ${err.message}`);
+      $("binderPageCountBadge").textContent = "Preview failed";
+    } finally {
+      $("binderPreviewBtn").disabled = false;
+    }
+  }
+
+  async function openBinderTabPage(qboId, taxYear) {
+    $("mainContainer").classList.add("hidden");
+    $("buView").classList.add("hidden");
+    $("taxYearControlWrap").classList.add("hidden");
+    $("binderView").classList.remove("hidden");
+    _setBinderViewError("");
+
+    document.title = `BU Binder — QBO #${qboId}`;
+    $("binderViewTitle").textContent = "Master BU Binder Recipe Editor";
+    $("binderViewSubhead").textContent = "Loading binder metadata...";
+
+    try {
+      const clientData = await apiGet("uber_api_client.cgi", {
+        qbo_id: qboId,
+        tax_year: taxYear,
+      });
+      state.activeClient = clientData;
+
+      const isArchived = (clientData.workflow || {}).lifecycle_stage === "Filed_Archived";
+      const savedBinder = clientData.bu_binder_recipe || null;
+      const orderedItems = _reconcileBinderOrder(
+        clientData,
+        savedBinder ? savedBinder.ordered_items : []
+      );
+      const binderNote = savedBinder ? savedBinder.binder_note || "" : "";
+
+      state.binderEditor = {
+        isOpen: true,
+        qboId: String(qboId),
+        taxYear: String(taxYear),
+        orderedItems,
+        binderNote,
+        previewObjectUrl: null,
+        isArchived,
+      };
+
+      $("binderViewSubhead").textContent = `${clientData.client_name} (QBO #${qboId})  •  Tax Year ${taxYear}`;
+      $("binderNoteInput").value = binderNote;
+      $("binderNoteInput").disabled = isArchived;
+      $("binderResetBtn").disabled = isArchived;
+      $("binderSaveBtn").classList.toggle("hidden", isArchived);
+
+      _renderBinderOrderList();
+      runBinderPreview();
+    } catch (err) {
+      _setBinderViewError(`Failed to load binder: ${err.message}`);
+    }
+  }
+
+  function closeBinderTab() {
+    _revokeBinderPreviewUrl();
+    const { qboId, taxYear } = state.binderEditor;
+    state.binderEditor.isOpen = false;
+    $("binderPdfIframe").src = "about:blank";
+    window.close();
+    if (qboId) {
+      state.taxYear = taxYear || state.taxYear;
+      $("taxYearSelect").value = state.taxYear;
+      document.title = "Tax Workpaper Portal";
+      openClientView(qboId, true);
+    }
+  }
+
+  async function saveBinderRecipe() {
+    const actor = requireActor();
+    const ed = state.binderEditor;
+    if (!actor || !ed.isOpen) return;
+
+    _setBinderViewError("");
+    $("binderSaveBtn").disabled = true;
+
+    try {
+      const orderedPayload = (ed.orderedItems || []).map((item) => ({
+        item_key: item.item_key,
+        rel_path: item.rel_path,
+      }));
+      const binderNote = ($("binderNoteInput").value || "").trim();
+
+      await apiPost("uber_api_bu_binder_save.cgi", {
+        action: "upsert",
+        qbo_id: ed.qboId,
+        tax_year: ed.taxYear,
+        actor,
+        ordered_items: orderedPayload,
+        binder_note: binderNote,
+      });
+
+      ed.binderNote = binderNote;
+      showToast("Saved Master BU Binder recipe.");
+      _notifyParentClientTab(ed.qboId, ed.taxYear, "binder_updated");
+      runBinderPreview();
+    } catch (err) {
+      _setBinderViewError(`Save failed: ${err.message}`);
+    } finally {
+      $("binderSaveBtn").disabled = false;
+    }
+  }
+
+  // ===========================================================================
+  // MUTATION HANDLERS (ANNOTATE, ALIAS, BU DISCARD, REFRESH, ARCHIVE)
+  // ===========================================================================
+  async function saveItemAnnotation(itemKey, patchObj, successMsg = "Saved workpaper update.") {
     const actor = requireActor();
     if (!actor || !state.activeClient) return;
 
     try {
-      await apiPost("uberapp_annotate.cgi", {
+      await apiPost("uber_api_annotate.cgi", {
         qbo_id: state.activeClient.qbo_id,
         tax_year: state.activeClient.tax_year,
         actor,
@@ -1412,12 +1710,59 @@
     }
   }
 
+  async function saveFileAlias(spUniqueId, displayName, successMsg = "Updated virtual display name.") {
+    const actor = requireActor();
+    if (!actor || !state.activeClient || !spUniqueId) return;
+
+    try {
+      await apiPost("uber_api_annotate.cgi", {
+        qbo_id: state.activeClient.qbo_id,
+        tax_year: state.activeClient.tax_year,
+        actor,
+        alias_update: {
+          sp_unique_id: spUniqueId,
+          display_name: displayName,
+        },
+      });
+      showToast(successMsg);
+      await openClientView(state.activeClient.qbo_id, false);
+    } catch (err) {
+      showToast(`Alias update failed: ${err.message}`);
+    }
+  }
+
+  async function discardRowBuRecipe(itemKey, relPath) {
+    const actor = requireActor();
+    if (!actor || !state.activeClient) return;
+
+    const confirmed = window.confirm(
+      `Discard the Backup Detail recipe for ${relPath}?\n\nThe original SharePoint file will not be modified.`
+    );
+    if (!confirmed) return;
+
+    const c = state.activeClient;
+    try {
+      await apiPost("uber_api_bu_save.cgi", {
+        action: "delete",
+        qbo_id: c.qbo_id,
+        tax_year: c.tax_year,
+        item_key: itemKey,
+        rel_path: relPath,
+        actor,
+      });
+      await saveItemAnnotation(itemKey, { bu_included: 0 }, "Discarded BU recipe.");
+    } catch (err) {
+      showToast(`BU discard failed: ${err.message}`);
+      await openClientView(c.qbo_id, false);
+    }
+  }
+
   async function saveWorkflowAssignment() {
     const actor = requireActor();
     if (!actor || !state.activeClient) return;
 
     try {
-      await apiPost("uberapp_annotate.cgi", {
+      await apiPost("uber_api_annotate.cgi", {
         qbo_id: state.activeClient.qbo_id,
         tax_year: state.activeClient.tax_year,
         actor,
@@ -1438,7 +1783,7 @@
     if (!actor || !state.activeClient) return;
 
     try {
-      const res = await apiPost("uberapp_refresh.cgi", {
+      const res = await apiPost("uber_api_refresh.cgi", {
         qbo_id: state.activeClient.qbo_id,
         tax_year: state.activeClient.tax_year,
         actor,
@@ -1469,7 +1814,7 @@
 
     try {
       $("archiveReturnBtn").disabled = true;
-      await apiPost("uberapp_archive.sh", {
+      await apiPost("uber_api_archive.sh", {
         qbo_id: state.activeClient.qbo_id,
         tax_year: state.activeClient.tax_year,
         actor,
@@ -1494,9 +1839,9 @@
 
     $("taxYearSelect").addEventListener("change", () => {
       state.taxYear = $("taxYearSelect").value;
-      if (state.activeClient && !state.buEditor.isOpen) {
+      if (state.activeClient && !state.buEditor.isOpen && !state.binderEditor.isOpen) {
         openClientView(state.activeClient.qbo_id, true);
-      } else if (!state.buEditor.isOpen) {
+      } else if (!state.buEditor.isOpen && !state.binderEditor.isOpen) {
         loadRoster(true);
       }
     });
@@ -1530,7 +1875,7 @@
       renderRoster();
     });
 
-    // Column sorting
+    // Roster column sorting
     $("rosterTable").querySelector("thead").addEventListener("click", (e) => {
       const th = e.target.closest("th.sortable");
       if (!th) return;
@@ -1539,7 +1884,6 @@
         state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
       } else {
         state.sortCol = col;
-        // Default descending for dates and numeric counts so newest/highest appear first
         state.sortDir = ["last_scanned", "extras", "checklist"].includes(col) ? "desc" : "asc";
       }
       state.currentPage = 1;
@@ -1569,7 +1913,7 @@
 
     $("reloadRosterBtn").addEventListener("click", () => loadRoster(true));
 
-    // Click client row -> Uber View
+    // Click client row -> Client Workpaper View
     $("rosterTableBody").addEventListener("click", (e) => {
       const tr = e.target.closest("tr[data-qbo-id]");
       if (!tr) return;
@@ -1579,74 +1923,100 @@
     $("backToRosterBtn").addEventListener("click", closeClientView);
     $("saveWorkflowBtn").addEventListener("click", saveWorkflowAssignment);
     $("requestRefreshBtn").addEventListener("click", requestClientRefresh);
-    $("buBinderCountBadge").addEventListener("click", openBuBinderPreview);
+    $("buBinderCountBadge").addEventListener("click", openBuBinderEditorTab);
     $("archiveReturnBtn").addEventListener("click", archiveClientReturn);
 
-    $("slotStatusFilter").addEventListener("change", (e) => {
-      state.slotFilter = e.target.value;
-      renderSlotsTable();
+    // Merged workpaper filters & column sorting
+    $("workpaperSearchInput").addEventListener("input", (e) => {
+      state.wpSearchQuery = e.target.value || "";
+      renderWorkpaperTable();
     });
 
-    $("extraBucketTabs").addEventListener("click", (e) => {
-      const btn = e.target.closest(".bucket-tab");
-      if (!btn) return;
-      document.querySelectorAll("#extraBucketTabs .bucket-tab").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.extraBucketFilter = btn.dataset.bucket || "ALL";
-      renderExtrasTable();
+    $("taDispositionFilter").addEventListener("change", (e) => {
+      state.taDispositionFilter = e.target.value;
+      renderWorkpaperTable();
     });
 
-    // Delegated actions inside slots & extras tables
+    $("hideIgnoredCheckbox").addEventListener("change", (e) => {
+      state.hideIgnored = e.target.checked;
+      renderWorkpaperTable();
+    });
+
+    $("workpaperTable").querySelector("thead").addEventListener("click", (e) => {
+      const th = e.target.closest("th.sortable");
+      if (!th) return;
+      const col = th.dataset.wpSort;
+      if (state.wpSortCol === col) {
+        state.wpSortDir = state.wpSortDir === "asc" ? "desc" : "asc";
+      } else {
+        state.wpSortCol = col;
+        state.wpSortDir = col === "bu_recipe" ? "desc" : "asc";
+      }
+      renderWorkpaperTable();
+    });
+
+    // Delegated changes & clicks inside merged workpaper table
     $("clientView").addEventListener("change", (e) => {
-      if (e.target.classList.contains("verify-checkbox")) {
-        saveItemAnnotation(e.target.dataset.itemKey, { is_verified: e.target.checked });
-      } else if (e.target.classList.contains("slot-override-select")) {
-        saveItemAnnotation(e.target.dataset.itemKey, {
-          manual_status: e.target.value || null,
-        });
+      const el = e.target;
+      if (el.classList.contains("ta-disposition-select")) {
+        saveItemAnnotation(
+          el.dataset.itemKey,
+          { ta_disposition: el.value },
+          `Set TA Disposition to ${el.value}.`
+        );
+      } else if (el.classList.contains("ta-note-input")) {
+        const orig = el.dataset.origNote || "";
+        if (el.value !== orig) {
+          saveItemAnnotation(el.dataset.itemKey, { ta_note: el.value }, "Saved TA Note.");
+        }
+      }
+    });
+
+    $("clientView").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target.classList.contains("ta-note-input")) {
+        e.preventDefault();
+        e.target.blur();
       }
     });
 
     $("clientView").addEventListener("click", (e) => {
-      if (e.target.classList.contains("bu-open-btn")) {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      if (btn.classList.contains("bu-open-btn")) {
         if (!state.activeClient) return;
         const url = buildBuTabUrl(
           state.activeClient.qbo_id,
           state.activeClient.tax_year,
-          e.target.dataset.itemKey,
-          e.target.dataset.relPath
+          btn.dataset.itemKey,
+          btn.dataset.relPath
         );
-        window.open(url, "_blank", "noopener");
-      } else if (e.target.classList.contains("promote-extra-btn")) {
-        const key =
-          e.target.dataset.itemKey ||
-          (e.target.dataset.filePath ? `extra:${e.target.dataset.filePath}` : "");
-        if (key) {
-          saveItemAnnotation(
-            key,
-            { manual_status: "Matched" },
-            "Promoted document to checklist."
-          );
-        }
-      } else if (e.target.classList.contains("demote-extra-btn")) {
-        const key =
-          e.target.dataset.itemKey ||
-          (e.target.dataset.filePath ? `extra:${e.target.dataset.filePath}` : "");
-        if (key) {
-          saveItemAnnotation(
-            key,
-            { manual_status: null },
-            "Returned document to Additional Uploads."
-          );
-        }
-      } else if (e.target.classList.contains("toggle-note-btn")) {
-        const editor = e.target.closest("td")?.querySelector(".inline-note-editor");
-        if (editor) editor.classList.toggle("hidden");
-      } else if (e.target.classList.contains("save-note-btn")) {
-        const key = e.target.dataset.itemKey;
-        const editor = e.target.closest("td")?.querySelector(".inline-note-editor");
-        const noteText = editor ? editor.querySelector("textarea").value : "";
-        saveItemAnnotation(key, { preparer_note: noteText });
+        window.open(url, "_blank");
+      } else if (btn.classList.contains("bu-discard-btn")) {
+        discardRowBuRecipe(btn.dataset.itemKey, btn.dataset.relPath);
+      } else if (btn.classList.contains("alias-use-btn")) {
+        saveFileAlias(
+          btn.dataset.spUniqueId,
+          btn.dataset.suggestedName,
+          `Now displaying "${btn.dataset.suggestedName}".`
+        );
+      } else if (btn.classList.contains("alias-edit-btn")) {
+        const nextName = window.prompt(
+          "Edit virtual display name (leave blank to reset to original SharePoint filename):",
+          btn.dataset.displayName || ""
+        );
+        if (nextName === null) return;
+        const clean = nextName.trim();
+        saveFileAlias(
+          btn.dataset.spUniqueId,
+          clean,
+          clean ? `Updated display name to "${clean}".` : "Reset to original SharePoint filename."
+        );
+      } else if (btn.classList.contains("alias-clear-btn")) {
+        saveFileAlias(
+          btn.dataset.spUniqueId,
+          "",
+          "Reset to original SharePoint filename."
+        );
       }
     });
 
@@ -1678,13 +2048,31 @@
       }
     });
 
-    // Cross-tab sync: refresh main client view when a BU tab saves/deletes a recipe
+    // Master Binder Recipe Editor Tab bindings
+    $("binderCloseTabBtn").addEventListener("click", closeBinderTab);
+    $("binderPreviewBtn").addEventListener("click", runBinderPreview);
+    $("binderResetBtn").addEventListener("click", resetBinderOrder);
+    $("binderSaveBtn").addEventListener("click", saveBinderRecipe);
+
+    $("binderOrderList").addEventListener("click", (e) => {
+      const upBtn = e.target.closest(".binder-move-up");
+      if (upBtn) {
+        moveBinderItem(Number(upBtn.dataset.idx), -1);
+        return;
+      }
+      const downBtn = e.target.closest(".binder-move-down");
+      if (downBtn) {
+        moveBinderItem(Number(downBtn.dataset.idx), 1);
+      }
+    });
+
     if (buChannel) {
       buChannel.addEventListener("message", (ev) => {
         const msg = ev.data || {};
         if (
-          msg.type === "bu_updated" &&
+          (msg.type === "bu_updated" || msg.type === "binder_updated") &&
           !state.buEditor.isOpen &&
+          !state.binderEditor.isOpen &&
           state.activeClient &&
           String(state.activeClient.qbo_id) === String(msg.qbo_id) &&
           String(state.activeClient.tax_year) === String(msg.tax_year)
@@ -1704,9 +2092,20 @@
 
     bindEvents();
 
-    // Support direct deep-linking via URL hash (#bu&... or #client=15&year=2026)
     const hash = window.location.hash.replace(/^#/, "");
-    if (hash.startsWith("bu&") || hash.startsWith("bu?")) {
+    if (hash.startsWith("binder&")) {
+      const params = new URLSearchParams(hash.slice(7));
+      const qboId = params.get("client");
+      const yr = params.get("year") || state.taxYear;
+      if (yr) {
+        state.taxYear = yr;
+        $("taxYearSelect").value = yr;
+      }
+      if (qboId) {
+        openBinderTabPage(qboId, yr);
+        return;
+      }
+    } else if (hash.startsWith("bu&")) {
       const params = new URLSearchParams(hash.slice(3));
       const qboId = params.get("client");
       const yr = params.get("year") || state.taxYear;

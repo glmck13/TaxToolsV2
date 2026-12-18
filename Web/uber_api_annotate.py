@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-Preparer Annotations & Workflow Update Endpoint.
+Preparer Annotations, Workflow & Virtual File Alias Update Endpoint.
 Method:   POST
 
 Handles:
   1. `workflow_update`: updating `lifecycle_stage` (Intake, Ready_For_Prep, In_Prep, Review)
      and/or `assigned_preparer` (note: transitioning to `Filed_Archived` must go through
-     `uberapp_archive.py` so the historical SharePoint HTML snapshot is generated).
-  2. `item_update`: upserting `is_verified`, `manual_status`, and `preparer_note` in
-     `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>[#p<page>]`
-     (including `manual_status='Matched'` / `null` to promote or demote extra uploads, or
-     status overrides on `auto_promoted` slots), recomputing materialized
-     `client_reconciliations` summary counts, and auto-promoting `Intake` -> `Ready_For_Prep`
-     if an override or promotion clears blockers.
+     `uber_api_archive.py` so the historical SharePoint HTML snapshot is generated).
+  2. `item_update`: upserting `ta_disposition`, `ta_note`, and `bu_included` in
+     `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>[#p<page>]`,
+     recomputing materialized `client_reconciliations` summary counts, and
+     auto-promoting `Intake` -> `Ready_For_Prep` if a disposition change clears blockers.
+  3. `alias_update`: upserting or deleting a virtual display alias in `file_aliases`
+     keyed by `(qbo_id, tax_year, sp_unique_id)`.
 
 Requires non-empty `actor` initials/name for audit attribution and blocks edits with
 409 Conflict if `lifecycle_stage == 'Filed_Archived'`.
@@ -20,19 +20,22 @@ Requires non-empty `actor` initials/name for audit attribution and blocks edits 
 
 import re
 import sqlite3
+from typing import Optional
 
 from uber_core import (
-    PROMOTED_EXTRA_STATUS,
     VALID_LIFECYCLE_STAGES,
-    VALID_MANUAL_STATUSES,
+    VALID_TA_DISPOSITIONS,
     connect_db,
+    delete_file_alias,
     get_default_tax_year,
     get_engaged_client,
+    normalize_sp_unique_id,
     read_cgi_json_body,
     recompute_effective_reconciliation_stats,
     sanitize_actor,
     send_error,
     send_json,
+    upsert_file_alias,
     utc_now_iso,
 )
 
@@ -56,7 +59,7 @@ def _sync_effective_stats_and_stage(
     if result is None or not allow_stage_promote:
         return False
 
-    tier, _ = result
+    tier = result[0]
     if tier in ("Ready", "Prep_Startable"):
         cur = conn.execute(
             """
@@ -96,12 +99,21 @@ def main() -> None:
 
     wf_update = payload.get("workflow_update")
     item_update = payload.get("item_update")
-    if not isinstance(wf_update, dict) and not isinstance(item_update, dict):
-        send_error("Request must include 'workflow_update' and/or 'item_update'.", status_code=400)
+    alias_update = payload.get("alias_update")
+    if (
+        not isinstance(wf_update, dict)
+        and not isinstance(item_update, dict)
+        and not isinstance(alias_update, dict)
+    ):
+        send_error(
+            "Request must include 'workflow_update', 'item_update', and/or 'alias_update'.",
+            status_code=400,
+        )
         return
 
     now_iso = utc_now_iso()
     auto_promoted = False
+    alias_display_name: Optional[str] = None
     conn = connect_db()
     try:
         with conn:
@@ -130,7 +142,7 @@ def main() -> None:
                     new_stage = str(wf_update["lifecycle_stage"]).strip()
                     if new_stage == "Filed_Archived":
                         send_error(
-                            "Use uberapp_archive.py to freeze and archive a filed return.",
+                            "Use uber_api_archive.py to freeze and archive a filed return.",
                             status_code=400,
                         )
                         return
@@ -168,59 +180,50 @@ def main() -> None:
                     )
                     return
 
-                is_extra_key = item_key.startswith("extra:")
-
                 existing = conn.execute(
                     """
-                    SELECT is_verified, manual_status, preparer_note
+                    SELECT ta_disposition, ta_note, bu_included
                     FROM preparer_annotations
                     WHERE qbo_id = ? AND tax_year = ? AND item_key = ?
                     """,
                     (qbo_id, tax_year, item_key),
                 ).fetchone()
 
-                if "manual_status" in item_update:
-                    raw_ms = item_update["manual_status"]
-                    if raw_ms is None or str(raw_ms).strip() == "":
-                        manual_status = None
+                if "ta_disposition" in item_update:
+                    raw_disp = item_update["ta_disposition"]
+                    if raw_disp is None or str(raw_disp).strip() == "":
+                        ta_disposition = "Needs Review"
                     else:
-                        manual_status = str(raw_ms).strip()
-                        if manual_status not in VALID_MANUAL_STATUSES:
+                        ta_disposition = str(raw_disp).strip()
+                        if ta_disposition not in VALID_TA_DISPOSITIONS:
                             send_error(
-                                f"Invalid manual_status '{manual_status}' for '{item_key}'.",
+                                f"Invalid ta_disposition '{ta_disposition}' for '{item_key}'.",
                                 status_code=400,
                             )
                             return
                 else:
-                    manual_status = existing["manual_status"] if existing else None
+                    ta_disposition = existing["ta_disposition"] if existing else "Needs Review"
 
-                if "is_verified" in item_update and item_update["is_verified"] is not None:
-                    is_verified = 1 if bool(item_update["is_verified"]) else 0
-                elif (
-                    is_extra_key
-                    and "manual_status" in item_update
-                    and manual_status == PROMOTED_EXTRA_STATUS
-                ):
-                    # Promoting an upload to the checklist marks it verified by default
-                    is_verified = 1
+                if "ta_note" in item_update:
+                    ta_note = str(item_update["ta_note"] or "").strip()[:2000]
                 else:
-                    is_verified = int(existing["is_verified"]) if existing else 0
+                    ta_note = existing["ta_note"] if existing else ""
 
-                if "preparer_note" in item_update:
-                    preparer_note = str(item_update["preparer_note"] or "").strip()[:2000]
+                if "bu_included" in item_update and item_update["bu_included"] is not None:
+                    bu_included = 1 if bool(item_update["bu_included"]) else 0
                 else:
-                    preparer_note = existing["preparer_note"] if existing else ""
+                    bu_included = int(existing["bu_included"]) if existing else 0
 
                 conn.execute(
                     """
                     INSERT INTO preparer_annotations
-                        (qbo_id, tax_year, item_key, is_verified, manual_status,
-                         preparer_note, updated_by, updated_at)
+                        (qbo_id, tax_year, item_key, ta_disposition, ta_note,
+                         bu_included, updated_by, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
-                        is_verified = excluded.is_verified,
-                        manual_status = excluded.manual_status,
-                        preparer_note = excluded.preparer_note,
+                        ta_disposition = excluded.ta_disposition,
+                        ta_note = excluded.ta_note,
+                        bu_included = excluded.bu_included,
                         updated_by = excluded.updated_by,
                         updated_at = excluded.updated_at
                     """,
@@ -228,15 +231,15 @@ def main() -> None:
                         qbo_id,
                         tax_year,
                         item_key,
-                        is_verified,
-                        manual_status,
-                        preparer_note,
+                        ta_disposition,
+                        ta_note,
+                        bu_included,
                         actor,
                         now_iso,
                     ),
                 )
 
-                if "manual_status" in item_update:
+                if "ta_disposition" in item_update:
                     auto_promoted = _sync_effective_stats_and_stage(
                         conn,
                         qbo_id,
@@ -244,20 +247,48 @@ def main() -> None:
                         now_iso,
                         allow_stage_promote=not explicit_stage_set,
                     )
+
+            if isinstance(alias_update, dict):
+                sp_unique_id = normalize_sp_unique_id(alias_update.get("sp_unique_id"))
+                if not sp_unique_id:
+                    send_error("Missing required 'sp_unique_id' for alias_update.", status_code=400)
+                    return
+
+                raw_display_name = alias_update.get("display_name")
+                clean_display_name = (
+                    "" if raw_display_name is None else str(raw_display_name).strip()
+                )
+                if not clean_display_name:
+                    delete_file_alias(conn, qbo_id, tax_year, sp_unique_id)
+                    alias_display_name = ""
+                else:
+                    try:
+                        alias_display_name = upsert_file_alias(
+                            conn,
+                            qbo_id,
+                            tax_year,
+                            sp_unique_id,
+                            clean_display_name,
+                            actor,
+                        )
+                    except ValueError as e:
+                        send_error(str(e), status_code=400)
+                        return
     finally:
         conn.close()
 
-    send_json(
-        {
-            "ok": True,
-            "qbo_id": qbo_id,
-            "tax_year": tax_year,
-            "updated_by": actor,
-            "updated_at": now_iso,
-            "auto_promoted_stage": "Ready_For_Prep" if auto_promoted else None,
-        },
-        status_code=200,
-    )
+    resp = {
+        "ok": True,
+        "qbo_id": qbo_id,
+        "tax_year": tax_year,
+        "updated_by": actor,
+        "updated_at": now_iso,
+        "auto_promoted_stage": "Ready_For_Prep" if auto_promoted else None,
+    }
+    if isinstance(alias_update, dict):
+        resp["alias_display_name"] = alias_display_name
+
+    send_json(resp, status_code=200)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ Behavior:
   1. Verifies the client is enrolled in `engaged_clients` for `tax_year`.
   2. Resolves the file on `SP_MOUNT_ROOT` (with rename/move fallback via `file_extractions`).
   3. Normalizes any supported format (.pdf, .msg, Office/CSV/HTML/TXT, images/.heic)
-     into an upright, unencrypted in-memory PDF via `uber_recipe_engine.normalize_to_pdf()`.
+     into an upright, unencrypted in-memory PDF via `uber_bu_engine.normalize_to_pdf()`.
   4. Streams raw `application/pdf` bytes inline with `X-BU-Total-Pages`,
      `X-BU-Resolved-Path`, and `X-BU-SHA256` metadata headers.
 """
@@ -31,7 +31,7 @@ from uber_core import (
     get_engaged_client,
     send_error,
 )
-from uber_recipe_engine import (
+from uber_bu_engine import (
     RecipeExecutionError,
     normalize_to_pdf,
     resolve_source_file_path,

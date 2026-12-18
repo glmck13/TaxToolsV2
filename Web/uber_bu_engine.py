@@ -3,9 +3,9 @@
 Declarative Backup Detail (BU) Recipe Execution & Binder Compilation Engine.
 
 Used by:
-  - uberapp_bu_preview.py (stateless live single-item PDF preview in split-pane editor)
-  - uberapp_bu_save.py    (validation of recipe_json prior to SQLite upsert)
-  - uberapp_archive.py    (compiling the master bookmarked _TA_BU_Detail_<YYYY>.pdf binder)
+  - uber_api_bu_preview.py (stateless live single-item PDF preview in split-pane editor)
+  - uber_api_bu_save.py    (validation of recipe_json prior to SQLite upsert)
+  - uber_api_archive.py    (compiling the master bookmarked _TA_BU_Detail_<YYYY>.pdf binder)
 
 Pipeline:
   1. Resolve source file on SP_MOUNT_ROOT (rel_path -> sp_unique_id / sha256 fallback).
@@ -49,7 +49,7 @@ try:
 except ImportError:
     Image = None  # type: ignore
 
-import uber_env  # noqa: F401
+import uber_config  # noqa: F401
 from uber_core import utc_now_iso
 
 CACHE_DIR = Path("/tmp/uber_bu_cache")
@@ -738,7 +738,6 @@ def _estimate_wrapped_line_count(
                 else:
                     if cur:
                         para_lines += 1
-                    # Account for single unbroken tokens wider than max_width
                     token_w = fitz.get_text_length(w, fontname=fontname, fontsize=fontsize)
                     if token_w > max_width and max_width > 0:
                         extra_wraps = int(token_w // max_width)
@@ -825,7 +824,6 @@ def _apply_sticky_notes(
 
             box_rect = fitz.Rect(x0, y0, x1, y1)
 
-            # 1. Native PDF Sticky-Note Icon
             try:
                 t_annot = page.add_text_annot(icon_pt, badge_text, icon="Note")
                 t_annot.set_info(title=actor or "Tax Preparer", content=badge_text)
@@ -834,7 +832,6 @@ def _apply_sticky_notes(
             except Exception:
                 pass
 
-            # 2. Printable Corner Callout Badge
             shape = page.new_shape()
             shape.draw_rect(box_rect)
             shape.finish(
@@ -1083,6 +1080,7 @@ def _build_cover_toc_pdf(
     archived_at: str,
     toc_entries: List[Dict[str, Any]],
     warnings: List[str],
+    binder_note: str = "",
 ) -> fitz.Document:
     """
     Generates a clean 1+ page Cover Sheet & Table of Contents PDF with clickable
@@ -1138,6 +1136,26 @@ def _build_cover_toc_pdf(
         sizes=(9.5, 8.5, 8.0),
     )
     y += 26.0
+
+    clean_note = _sanitize_pdf_ascii((binder_note or "").strip())
+    if clean_note:
+        note_lines = _estimate_wrapped_line_count(
+            [clean_note], max_width=(pw - 2 * margin_x - 16.0), fontname="helv", fontsize=8.5
+        )
+        note_h = min(140.0, max(34.0, note_lines * 11.5 + 18.0))
+        note_box = fitz.Rect(margin_x, y, pw - margin_x, y + note_h)
+        ns = page.new_shape()
+        ns.draw_rect(note_box)
+        ns.finish(color=(0.15, 0.39, 0.92), fill=(0.94, 0.96, 1.0), width=0.8)
+        ns.commit()
+        page.insert_textbox(
+            fitz.Rect(margin_x + 8.0, y + 6.0, pw - margin_x - 8.0, y + note_h - 6.0),
+            f"Binder / TOC Note: {clean_note}",
+            fontsize=8.5,
+            fontname="helv",
+            color=(0.06, 0.09, 0.16),
+        )
+        y += note_h + 12.0
 
     if warnings:
         warn_box = fitz.Rect(margin_x, y, pw - margin_x, y + 36.0)
@@ -1301,6 +1319,72 @@ def _build_error_placeholder_pdf(
     return doc
 
 
+def _load_binder_recipe_state(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+) -> Tuple[List[Tuple[str, str]], str]:
+    """Loads saved `(item_key, rel_path)` order and `binder_note` from `bu_binder_recipes`."""
+    try:
+        row = conn.execute(
+            """
+            SELECT ordered_items_json, binder_note
+            FROM bu_binder_recipes
+            WHERE qbo_id = ? AND tax_year = ?
+            """,
+            (qbo_id, tax_year),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return [], ""
+
+    if not row:
+        return [], ""
+
+    ordered_pairs: List[Tuple[str, str]] = []
+    try:
+        parsed = json.loads(row["ordered_items_json"] or "[]")
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if isinstance(entry, dict):
+                    ik = str(entry.get("item_key") or "").strip()
+                    rp = str(entry.get("rel_path") or "").strip()
+                    if ik and rp:
+                        ordered_pairs.append((ik, rp))
+    except Exception:
+        ordered_pairs = []
+
+    binder_note = str(row["binder_note"] or "").strip()
+    return ordered_pairs, binder_note
+
+
+def _reconcile_recipe_rows_order(
+    rows: List[sqlite3.Row],
+    preferred_order: List[Tuple[str, str]],
+) -> List[sqlite3.Row]:
+    """
+    Orders included `bu_recipes` rows according to `preferred_order`, dropping
+    any stale/excluded pairs and appending newly included items deterministically.
+    """
+    by_pair: Dict[Tuple[str, str], sqlite3.Row] = {
+        (r["item_key"], r["rel_path"]): r for r in rows
+    }
+    ordered_rows: List[sqlite3.Row] = []
+    seen: Set[Tuple[str, str]] = set()
+
+    for pair in preferred_order:
+        if pair in by_pair and pair not in seen:
+            seen.add(pair)
+            ordered_rows.append(by_pair[pair])
+
+    for r in rows:
+        pair = (r["item_key"], r["rel_path"])
+        if pair not in seen:
+            seen.add(pair)
+            ordered_rows.append(r)
+
+    return ordered_rows
+
+
 def compile_master_binder(
     conn: sqlite3.Connection,
     qbo_id: str,
@@ -1311,11 +1395,15 @@ def compile_master_binder(
     archived_at: Optional[str] = None,
     slot_context_by_key: Optional[Dict[str, Dict[str, Any]]] = None,
     strict: bool = False,
+    draft_ordered_items: Optional[List[Dict[str, Any]]] = None,
+    draft_binder_note: Optional[str] = None,
 ) -> Tuple[Optional[bytes], Dict[str, Any]]:
     """
-    Loads all `is_included = 1` recipes for `(qbo_id, tax_year)` ordered by `sort_order`,
-    executes each recipe against its SharePoint source file, prepends a clickable Cover Sheet
-    & Table of Contents, sets PDF outline bookmarks, and returns `(pdf_bytes, summary_meta)`.
+    Loads all `is_included = 1` recipes for `(qbo_id, tax_year)`, reconciles their
+    order against `bu_binder_recipes` (or optional draft overrides), executes each
+    recipe against its SharePoint source file, prepends a clickable Cover Sheet &
+    Table of Contents (with `binder_note`), sets PDF outline bookmarks, and returns
+    `(pdf_bytes, summary_meta)`.
 
     If there are 0 included recipes for the client, returns `(None, {"recipe_count": 0, ...})`.
     """
@@ -1323,10 +1411,10 @@ def compile_master_binder(
     rows = conn.execute(
         """
         SELECT item_key, rel_path, source_sha256, source_sp_unique_id,
-               sort_order, bookmark_title, recipe_json, updated_by
+               bookmark_title, recipe_json, updated_by
         FROM bu_recipes
         WHERE qbo_id = ? AND tax_year = ? AND is_included = 1
-        ORDER BY sort_order ASC, item_key ASC, rel_path ASC
+        ORDER BY item_key ASC, rel_path ASC
         """,
         (qbo_id, tax_year),
     ).fetchall()
@@ -1335,15 +1423,37 @@ def compile_master_binder(
         return None, {
             "recipe_count": 0,
             "total_pages": 0,
+            "binder_note": "",
             "warnings": [],
         }
+
+    saved_order, saved_note = _load_binder_recipe_state(conn, qbo_id, tax_year)
+
+    if draft_ordered_items is not None:
+        preferred_order: List[Tuple[str, str]] = []
+        for entry in draft_ordered_items:
+            if isinstance(entry, dict):
+                ik = str(entry.get("item_key") or "").strip()
+                rp = str(entry.get("rel_path") or "").strip()
+                if ik and rp:
+                    preferred_order.append((ik, rp))
+    else:
+        preferred_order = saved_order
+
+    binder_note = (
+        str(draft_binder_note).strip()[:2000]
+        if draft_binder_note is not None
+        else saved_note
+    )
+
+    ordered_rows = _reconcile_recipe_rows_order(list(rows), preferred_order)
 
     ctx_map = slot_context_by_key or {}
     rendered_fragments: List[Tuple[Dict[str, Any], fitz.Document]] = []
     warnings: List[str] = []
 
     try:
-        for idx, r in enumerate(rows, start=1):
+        for idx, r in enumerate(ordered_rows, start=1):
             item_key = r["item_key"]
             rel_path = r["rel_path"]
             bookmark_title = (r["bookmark_title"] or "").strip() or f"{idx}. {rel_path}"
@@ -1411,6 +1521,7 @@ def compile_master_binder(
             archived_at=ts,
             toc_entries=toc_entries,
             warnings=warnings,
+            binder_note=binder_note,
         )
         cover_pages = len(probe_cover)
         probe_cover.close()
@@ -1428,6 +1539,7 @@ def compile_master_binder(
             archived_at=ts,
             toc_entries=toc_entries,
             warnings=warnings,
+            binder_note=binder_note,
         )
 
         master = fitz.open()
@@ -1464,6 +1576,7 @@ def compile_master_binder(
             "recipe_count": len(rendered_fragments),
             "cover_pages": cover_pages,
             "total_pages": total_pages,
+            "binder_note": binder_note,
             "warnings": warnings,
         }
     finally:

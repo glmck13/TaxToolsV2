@@ -10,6 +10,8 @@ _DEFAULTS = {
     "SP_MOUNT_ROOT": "/var/www/SharePoint/Company",
     "SP_SITE_URL": "https://tarrantadvisors.sharepoint.com/sites/Company",
     "SP_DRIVE_ID": "",
+    "SP_ALTSITE_URL": "https://tarrantadvisors.sharepoint.com/sites/TarrantAdvisorsShare",
+    "SP_ALTDRIVE_ID": "",
     "M365_GRAPH_TOKEN": "",
 
     # Azure AI Services
