@@ -310,6 +310,7 @@ def build_durable_sp_url(
     sp_unique_id: Optional[str],
     page: Optional[int] = None,
     sp_site_url: Optional[str] = None,
+    action: str = "interactivepreview",
 ) -> Optional[str]:
     """
     Constructs a move/rename-proof SharePoint viewer URL using the file's immutable
@@ -321,7 +322,8 @@ def build_durable_sp_url(
     if not site:
         return None
     clean_guid = sp_unique_id.strip().strip("{}")
-    url = f"{site}/_layouts/15/WopiFrame.aspx?sourcedoc=%7B{clean_guid}%7D&action=interactivepreview"
+    clean_action = urllib.parse.quote((action or "interactivepreview").strip(), safe="")
+    url = f"{site}/_layouts/15/WopiFrame.aspx?sourcedoc=%7B{clean_guid}%7D&action={clean_action}"
     if isinstance(page, int) and page > 0:
         url += f"#page={page}"
     return url

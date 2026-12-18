@@ -156,8 +156,11 @@ def build_smart_sp_url(
 
     # 1. Standard non-.msg files with a SharePoint listItemUniqueId
     if unique_id and not is_msg:
+        ext = posixpath.splitext(lower_container)[1]
+        edit_exts = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
+        sp_action = "edit" if ext in edit_exts else "interactivepreview"
         safe_page = page if is_pdf else None
-        return build_durable_sp_url(unique_id, page=safe_page)
+        return build_durable_sp_url(unique_id, page=safe_page, action=sp_action)
 
     # 2. `.msg` containers (or fallback when unique_id is absent):
     #    Open directly in SharePoint's native library/email previewer via AllItems.aspx

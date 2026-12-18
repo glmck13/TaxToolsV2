@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Tax Workpaper Portal</title>
-  <link rel="stylesheet" href="/css/uber.css?v=1.5">
+  <title>BU Portal</title>
+  <link rel="stylesheet" href="/css/uber.css?v=1.6">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-brand">
-      <h1>Tax Workpaper Portal</h1>
+      <h1>BU Portal</h1>
     </div>
     <div class="topbar-controls">
       <label for="actorInput">
@@ -117,28 +117,41 @@
     <!-- VIEW 2: SINGLE-CLIENT WORKPAPER VIEW -->
     <section id="clientView" class="hidden">
       <div class="client-header">
-        <div>
+        <div class="client-header-main">
           <button id="backToRosterBtn" class="btn btn-sm no-print" type="button">&larr; Back to Triage Roster</button>
-          <h2 class="client-title" id="clientTitle">Client Workpaper</h2>
+          <div class="client-title-row">
+            <h2 class="client-title" id="clientTitle">Client Workpaper</h2>
+            <span id="clientStatusBadge"></span>
+          </div>
           <div class="meta-line" id="clientMeta"></div>
         </div>
-        <div class="toolbar-right no-print" id="clientActionButtons">
-          <label style="font-size:12px;color:#475569;">
-            Stage:
-            <select id="clientStageSelect">
-              <option value="Intake">Intake</option>
-              <option value="Ready_For_Prep">Ready For Prep</option>
-              <option value="In_Prep">In Prep</option>
-              <option value="Review">Review</option>
-            </select>
-          </label>
-          <label style="font-size:12px;color:#475569;">
-            Assigned:
-            <input id="assignedPreparerInput" type="text" maxlength="32" size="10" placeholder="Initials">
-          </label>
-          <button id="saveWorkflowBtn" class="btn btn-sm" type="button">Save Assignment</button>
+
+        <div class="client-actions-wrap no-print" id="clientActionButtons">
+          <div class="assign-wrap">
+            <button id="assignToggleBtn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="assignPopover">
+              Assign &#9662;
+            </button>
+            <div id="assignPopover" class="assign-popover hidden" role="dialog" aria-label="Workflow assignment">
+              <label class="assign-field">
+                <span>Stage</span>
+                <select id="clientStageSelect">
+                  <option value="Intake">Intake</option>
+                  <option value="Ready_For_Prep">Ready For Prep</option>
+                  <option value="In_Prep">In Prep</option>
+                  <option value="Review">Review</option>
+                </select>
+              </label>
+              <label class="assign-field">
+                <span>Assigned</span>
+                <input id="assignedPreparerInput" type="text" maxlength="32" placeholder="Initials">
+              </label>
+              <div class="assign-actions">
+                <button id="saveWorkflowBtn" class="btn btn-sm btn-primary" type="button">Save</button>
+              </div>
+            </div>
+          </div>
+          <button id="buBinderCountBadge" class="btn btn-sm bu-binder-btn bu-binder-muted" type="button" disabled title="No included Backup Detail (BU) artifacts to preview">BU Binder: 0</button>
           <button id="requestRefreshBtn" class="btn btn-sm btn-primary" type="button">Request Re-Scan</button>
-          <button id="buBinderCountBadge" class="btn btn-sm badge badge-muted" type="button" disabled title="No included Backup Detail (BU) artifacts to preview">BU Binder: 0</button>
           <button id="archiveReturnBtn" class="btn btn-sm btn-archive" type="button">Mark Filed &amp; Archive</button>
         </div>
       </div>
@@ -321,6 +334,6 @@
   </section>
 
   <div id="toast" class="toast"></div>
-  <script src="/js/uber.js?v=1.5"></script>
+  <script src="/js/uber.js?v=1.6"></script>
 </body>
 </html>

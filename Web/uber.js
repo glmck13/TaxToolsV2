@@ -1,5 +1,5 @@
 /* /var/www/tarrantadvisors/js/uber.js
-   Vanilla ES6 frontend controller for Tax Workpaper Portal. */
+   Vanilla ES6 frontend controller for BU Portal. */
 
 (() => {
   "use strict";
@@ -160,6 +160,15 @@
     } catch {
       return isoStr;
     }
+  }
+
+  function setAssignPopoverOpen(open) {
+    const btn = $("assignToggleBtn");
+    const popover = $("assignPopover");
+    if (!btn || !popover) return;
+    const isOpen = Boolean(open);
+    popover.classList.toggle("hidden", !isOpen);
+    btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
   }
 
   function requireActor() {
@@ -454,6 +463,7 @@
   // ===========================================================================
   async function openClientView(qboId, pushHash = true) {
     showGlobalError("");
+    setAssignPopoverOpen(false);
     $("buView").classList.add("hidden");
     $("binderView").classList.add("hidden");
     $("mainContainer").classList.remove("hidden");
@@ -461,6 +471,8 @@
     $("rosterView").classList.add("hidden");
     $("clientView").classList.remove("hidden");
     $("clientTitle").textContent = `Loading QBO #${qboId}...`;
+    $("clientTitle").removeAttribute("title");
+    $("clientStatusBadge").innerHTML = "";
     $("workpaperTableBody").innerHTML =
       '<tr><td colspan="8" class="muted">Loading workpaper details...</td></tr>';
 
@@ -483,6 +495,7 @@
   }
 
   function closeClientView() {
+    setAssignPopoverOpen(false);
     state.activeClient = null;
     window.location.hash = "";
     $("clientView").classList.add("hidden");
@@ -501,7 +514,7 @@
     }
 
     const url = buildBinderTabUrl(c.qbo_id, c.tax_year);
-    const win = window.open(url, "_blank");
+    window.open(url, "_blank");
   }
 
   function renderClientView() {
@@ -512,40 +525,52 @@
     const isArchived = wf.lifecycle_stage === "Filed_Archived";
     const buCount = Number(wf.bu_included_count || 0);
     const clientLogUrl = normalizeHttpUrl(wf.client_log_url);
-    const clientLogHtml = clientLogUrl
-      ? `<span>&bull;</span><span><a class="doc-link" href="${escapeHtml(
-          clientLogUrl
-        )}" target="_blank" rel="noopener">Client Log</a></span>`
-      : "";
-    const syntheticBadge =
-      c.checklist_source === "synthetic"
-        ? '<span>&bull;</span><span><span class="badge badge-muted">New Client Baseline</span></span>'
-        : "";
 
-    $("clientTitle").textContent = `${c.client_name} (QBO #${c.qbo_id})`;
-    $("clientMeta").innerHTML = `
-      <span>Folder: <strong>${escapeHtml(c.sp_folder || "Unmapped")}</strong></span>
-      ${clientLogHtml}
-      <span>&bull;</span>
-      <span>${
-        isArchived
-          ? '<span class="badge badge-archived">Filed &amp; Archived</span>'
-          : renderReadinessBadge(wf.readiness_tier, wf.blocker_count)
-      }</span>
-      ${syntheticBadge}
-      <span>&bull;</span>
-      <span>Last Scanned: ${formatShortDate(wf.last_scanned_at)}</span>
-      <span>&bull;</span>
-      <span>Last OpenAI Scan: ${formatShortDate(wf.last_openai_scan_at)}</span>
-      <span>&bull;</span>
-      <span>Latest Client File: ${formatShortDate(wf.last_client_upload_at)}</span>
-    `;
+    const titleEl = $("clientTitle");
+    titleEl.textContent = `${c.client_name} (QBO #${c.qbo_id})`;
+    if (c.sp_folder) {
+      titleEl.title = `SharePoint Folder: ${c.sp_folder}`;
+    } else {
+      titleEl.removeAttribute("title");
+    }
+
+    const statusBadgeEl = $("clientStatusBadge");
+    if (statusBadgeEl) {
+      statusBadgeEl.innerHTML = isArchived
+        ? '<span class="badge badge-archived">Filed &amp; Archived</span>'
+        : renderReadinessBadge(wf.readiness_tier, wf.blocker_count);
+    }
+
+    const scanTooltip = [
+      `Last Scanned: ${formatShortDate(wf.last_scanned_at)}`,
+      `Last OpenAI Scan: ${formatShortDate(wf.last_openai_scan_at)}`,
+      `Latest Client File: ${formatShortDate(wf.last_client_upload_at)}`,
+    ].join(" | ");
+
+    const metaParts = [
+      `<span title="${escapeHtml(scanTooltip)}">Scanned ${escapeHtml(
+        formatShortDate(wf.last_scanned_at)
+      )}</span>`,
+    ];
+    if (clientLogUrl) {
+      metaParts.push(
+        `<a class="doc-link" href="${escapeHtml(
+          clientLogUrl
+        )}" target="_blank" rel="noopener">Client Log</a>`
+      );
+    }
+    if (c.checklist_source === "synthetic") {
+      metaParts.push('<span class="badge badge-muted">New Client Baseline</span>');
+    }
+    $("clientMeta").innerHTML = metaParts.join('<span>&bull;</span>');
 
     const buBadge = $("buBinderCountBadge");
     if (buBadge) {
       buBadge.textContent = `BU Binder: ${buCount}`;
       buBadge.className =
-        buCount > 0 ? "btn btn-sm badge badge-startable" : "btn btn-sm badge badge-muted";
+        buCount > 0
+          ? "btn btn-sm bu-binder-btn bu-binder-active"
+          : "btn btn-sm bu-binder-btn bu-binder-muted";
       buBadge.disabled = buCount <= 0;
       buBadge.title =
         buCount > 0
@@ -555,6 +580,7 @@
 
     const archBanner = $("clientArchivedBanner");
     if (isArchived) {
+      setAssignPopoverOpen(false);
       const spLink = wf.archived_sp_url
         ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(
             wf.archived_sp_url
@@ -1229,6 +1255,7 @@
   }
 
   async function openBuTabPage(qboId, taxYear, itemKey, relPath) {
+    setAssignPopoverOpen(false);
     $("mainContainer").classList.add("hidden");
     $("binderView").classList.add("hidden");
     $("taxYearControlWrap").classList.add("hidden");
@@ -1342,7 +1369,7 @@
     if (qboId) {
       state.taxYear = taxYear || state.taxYear;
       $("taxYearSelect").value = state.taxYear;
-      document.title = "Tax Workpaper Portal";
+      document.title = "BU Portal";
       openClientView(qboId, true);
     }
   }
@@ -1592,6 +1619,7 @@
   }
 
   async function openBinderTabPage(qboId, taxYear) {
+    setAssignPopoverOpen(false);
     $("mainContainer").classList.add("hidden");
     $("buView").classList.add("hidden");
     $("taxYearControlWrap").classList.add("hidden");
@@ -1649,7 +1677,7 @@
     if (qboId) {
       state.taxYear = taxYear || state.taxYear;
       $("taxYearSelect").value = state.taxYear;
-      document.title = "Tax Workpaper Portal";
+      document.title = "BU Portal";
       openClientView(qboId, true);
     }
   }
@@ -1771,6 +1799,7 @@
           assigned_preparer: ($("assignedPreparerInput").value || "").trim(),
         },
       });
+      setAssignPopoverOpen(false);
       showToast("Updated workflow stage & preparer assignment.");
       await openClientView(state.activeClient.qbo_id, false);
     } catch (err) {
@@ -1921,6 +1950,23 @@
     });
 
     $("backToRosterBtn").addEventListener("click", closeClientView);
+    $("assignToggleBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const popover = $("assignPopover");
+      const isCurrentlyOpen = popover && !popover.classList.contains("hidden");
+      setAssignPopoverOpen(!isCurrentlyOpen);
+    });
+    document.addEventListener("click", (e) => {
+      const wrap = e.target.closest(".assign-wrap");
+      if (!wrap) {
+        setAssignPopoverOpen(false);
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        setAssignPopoverOpen(false);
+      }
+    });
     $("saveWorkflowBtn").addEventListener("click", saveWorkflowAssignment);
     $("requestRefreshBtn").addEventListener("click", requestClientRefresh);
     $("buBinderCountBadge").addEventListener("click", openBuBinderEditorTab);
