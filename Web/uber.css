@@ -1017,3 +1017,45 @@ textarea:focus {
     border-bottom: 1px solid var(--border-light);
   }
 }
+
+/* Row backgrounds: Assess = white, Keep = light green, Skip = light grey */
+#workpaperTable tbody tr.row-assess {
+  background-color: #ffffff;
+}
+#workpaperTable tbody tr.row-assess > td:first-child {
+  box-shadow: inset 3px 0 0 #cbd5e1;
+}
+
+#workpaperTable tbody tr.row-keep {
+  background-color: #dcfce7;
+}
+#workpaperTable tbody tr.row-keep > td:first-child {
+  box-shadow: inset 3px 0 0 #16a34a;
+}
+
+#workpaperTable tbody tr.row-skip {
+  background-color: #e2e8f0;
+  color: #334155;
+}
+#workpaperTable tbody tr.row-skip > td:first-child {
+  box-shadow: inset 3px 0 0 #64748b;
+}
+#workpaperTable tbody tr.row-skip .doc-link {
+  color: #1e3a5f;
+}
+
+/* Keep disposition dropdowns black & white */
+#workpaperTable tbody .ta-disposition-select,
+#workpaperTable tbody .ta-disposition-select.ta-disp-assess,
+#workpaperTable tbody .ta-disposition-select.ta-disp-keep,
+#workpaperTable tbody .ta-disposition-select.ta-disp-skip {
+  border-color: #334155;
+  background-color: #ffffff;
+  color: #0f172a;
+}
+
+#workpaperTable tbody .ta-note-input {
+  background-color: #ffffff;
+  color: #0f172a;
+  border-color: #334155;
+}

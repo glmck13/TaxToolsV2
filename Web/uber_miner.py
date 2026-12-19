@@ -487,7 +487,7 @@ class MinerStateStore:
         )
         completion_pct = round((matched_cnt / total_cnt) * 100.0, 2) if total_cnt > 0 else 100.0
         readiness_tier, blocker_count = evaluate_readiness(
-            slots, extras, checklist_source=recon_dict["checklist_source"]
+            slots, extras, checklist_source=recon_dict.get("checklist_source") or "proconnect"
         )
 
         with self.lock, self.conn:
@@ -1643,6 +1643,10 @@ def process_file_bytes(
                     cached_att = store.get_cached_by_sha(tax_year, att_sha)
                     if cached_att is not None:
                         base_recs, _, _ = cached_att
+                        bad_statuses = {"DI_API_ERROR", "READ_ERROR", "EMAIL_PARSE_ERROR", "IMAGE_CONVERT_ERROR", "CORRUPT_PDF", "EMPTY_PDF"}
+                        if any((r.get("status") in bad_statuses) for r in base_recs):
+                            cached_att = None
+                    if cached_att is not None:
                         records.extend(
                             _remap_cached_artifacts(
                                 base_recs,
@@ -2322,7 +2326,7 @@ def validate_and_normalize_reconciliation(
                     )
 
         # Swap if preliminary file was placed in matched_files while final file landed in superseded
-        if matched_refs and clean_sups:
+        if len(matched_refs) == 1 and clean_sups:
             first_fp = matched_refs[0]["rel_path"]
             first_u = uploads_by_path.get(first_fp, {})
             if _is_actually_preliminary(first_fp, first_u.get("fallback_snippet") or ""):
@@ -2537,14 +2541,16 @@ def _parse_with_backoff(
 
     for attempt in range(max_retries):
         try:
-            return oa_client.beta.chat.completions.parse(
-                model=deployment_name,
-                messages=messages,
-                response_format=ClientReconciliationResult,
-                max_completion_tokens=token_budget,
-                reasoning_effort=reasoning_effort,
-                timeout=180.0,
-            )
+            req_kwargs = {
+                "model": deployment_name,
+                "messages": messages,
+                "response_format": ClientReconciliationResult,
+                "max_completion_tokens": token_budget,
+                "timeout": 180.0,
+            }
+            if reasoning_effort:
+                req_kwargs["reasoning_effort"] = reasoning_effort
+            return oa_client.beta.chat.completions.parse(**req_kwargs)
         except LengthFinishReasonError:
             if token_budget < 32768:
                 token_budget = 32768
@@ -2733,12 +2739,18 @@ UPLOADED ARTIFACTS (NO PII):
     _deduplicate_suggested_filenames(
         validated_dict["checklist_results"], validated_dict["extra_or_unmatched_uploads"]
     )
-    validated_dict["executive_summary"] = re.sub(
-        r"\(\d+ extra/unmatched upload\(s\)\)",
-        f"({len(validated_dict['extra_or_unmatched_uploads'])} extra/unmatched upload(s))",
-        validated_dict["executive_summary"],
-        count=1,
+    extra_total = len(validated_dict["extra_or_unmatched_uploads"])
+    slots_all = validated_dict["checklist_results"]
+    m_cnt = sum(1 for s in slots_all if s.get("status") == "Matched")
+    p_cnt = sum(1 for s in slots_all if s.get("status") == "Partial")
+    miss_cnt = sum(1 for s in slots_all if s.get("status") == "Missing")
+    new_prefix = (
+        f"Checklist status: {m_cnt}/{len(slots_all)} matched"
+        + (f", {p_cnt} partial" if p_cnt else "")
+        + f", {miss_cnt} missing ({extra_total} extra/unmatched upload(s)). "
     )
+    summary_body = re.sub(r"^Checklist status:[^.]+\.\s*", "", validated_dict["executive_summary"])
+    validated_dict["executive_summary"] = new_prefix + summary_body
 
     return validated_dict, p_tokens, c_tokens, cached_tokens
 
@@ -2905,12 +2917,16 @@ def process_single_client(
     try:
         checklist = load_client_checklist(doc_root, qbo_id, client_name=client_name)
         client_name = checklist["client_name"] or client_name
+        t_disc = time.time()
         files = discover_client_files(
             sp_mount=sp_mount,
             sp_folder_name=sp_folder,
             tax_year=tax_year,
             graph_resolver=graph_resolver,
         )
+        disc_elapsed = time.time() - t_disc
+        if disc_elapsed > 30.0:
+            sys.stderr.write(f"  [WARN] Folder discovery took {disc_elapsed:.1f}s for {sp_folder}\n")
     except Exception as e:
         print(f"  [ERROR] {e}")
         store.clear_workflow_flags(qbo_id, tax_year, clear_pa=is_pa_sweep, error_msg=str(e))
@@ -3020,7 +3036,13 @@ def process_single_client(
             except Exception as e:
                 err_msg = f"OpenAI reconciliation failed: {e}"
                 print(f"  [ERROR] {err_msg}")
-                store.clear_workflow_flags(qbo_id, tax_year, clear_pa=is_pa_sweep, error_msg=err_msg)
+                now_iso = utc_now_iso()
+                with store.lock, store.conn:
+                    ensure_workflow_row(store.conn, qbo_id, tax_year)
+                    store.conn.execute(
+                        "UPDATE client_workflow SET last_error = ?, updated_at = ? WHERE qbo_id = ? AND tax_year = ?",
+                        (err_msg, now_iso, qbo_id, tax_year),
+                    )
                 return
 
     recon_dict["checklist_source"] = checklist["checklist_source"]

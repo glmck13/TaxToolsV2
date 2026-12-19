@@ -317,11 +317,11 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
     ).fetchall()
     recipes = conn.execute(
         """
-        SELECT item_key, rel_path, suggested_filename, sort_order, is_included, bookmark_title,
+        SELECT item_key, rel_path, suggested_filename, is_included, bookmark_title,
                source_sha256, updated_by, updated_at
         FROM bu_recipes
         WHERE qbo_id = ? AND tax_year = ?
-        ORDER BY sort_order ASC, item_key ASC, rel_path ASC;
+        ORDER BY item_key ASC, rel_path ASC;
         """,
         (qbo_id, tax_year),
     ).fetchall()
@@ -379,7 +379,7 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
         sha_short = b["source_sha256"][:10] if b["source_sha256"] else "none"
         sugg_str = f", sugg={b['suggested_filename']!r}" if b["suggested_filename"] else ""
         print(
-            f"  [{inc_flag}] #{b['sort_order']} {b['item_key']} -> {b['rel_path']} "
+            f"  [{inc_flag}] {b['item_key']} -> {b['rel_path']} "
             f"(title={b['bookmark_title']!r}{sugg_str}, sha={sha_short}..., by={b['updated_by']})"
         )
 
@@ -513,14 +513,14 @@ def cmd_recipes(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json:
     rows = conn.execute(
         """
         SELECT b.item_key, b.rel_path, b.suggested_filename, b.source_sha256,
-               b.source_sp_unique_id, b.sort_order, b.is_included, b.bookmark_title,
+               b.source_sp_unique_id, b.is_included, b.bookmark_title,
                b.recipe_json, b.updated_by, b.updated_at,
                f.sha256 AS live_sha256
         FROM bu_recipes b
         LEFT JOIN file_extractions f
           ON b.qbo_id = f.qbo_id AND b.tax_year = f.tax_year AND b.rel_path = f.rel_path
         WHERE b.qbo_id = ? AND b.tax_year = ?
-        ORDER BY b.sort_order ASC, b.item_key ASC, b.rel_path ASC;
+        ORDER BY b.item_key ASC, b.rel_path ASC;
         """,
         (qbo_id, tax_year),
     ).fetchall()
@@ -539,7 +539,7 @@ def cmd_recipes(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json:
         else:
             freshness = "CURRENT"
         print(
-            f"\n  #{r['sort_order']} [{inc_str}] [{freshness}] {r['item_key']} | {r['rel_path']}\n"
+            f"\n  [{inc_str}] [{freshness}] {r['item_key']} | {r['rel_path']}\n"
             f"    bookmark={r['bookmark_title']!r} | suggested={r['suggested_filename']!r} | "
             f"by={r['updated_by']} @ {r['updated_at']}"
         )
@@ -779,7 +779,7 @@ def cmd_set_annotation(
     final_disp = (
         clean_disp
         if clean_disp is not None
-        else (existing["ta_disposition"] if existing else "Needs Review")
+        else (existing["ta_disposition"] if existing else "Assess")
     )
     final_note = ta_note if ta_note is not None else (existing["ta_note"] if existing else "")
     final_bu = (

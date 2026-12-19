@@ -9,11 +9,9 @@
   const BU_SYNC_CHANNEL = "ta_uber_bu_sync";
 
   const TA_DISPOSITIONS = [
-    "Needs Review",
-    "Include",
-    "Missing / Partial",
-    "Waived / N/A",
-    "Ignore",
+    "Assess",
+    "Keep",
+    "Skip",
   ];
 
   const state = {
@@ -650,7 +648,7 @@
       const formCat = s.expected_doc_type.trim();
       const aiDisp = s.ai_disposition;
       const aiNote = s.notes || "";
-      const taDisp = ann.ta_disposition || "Needs Review";
+      const taDisp = ann.ta_disposition || "Assess";
       const taNote = ann.ta_note || "";
       const matchedFiles = Array.isArray(s.matched_files) ? s.matched_files : [];
 
@@ -727,7 +725,7 @@
         aiDisposition: ex.ai_disposition,
         aiNote: ex.detected_summary || "",
         minedNuggets: ex.mined_nuggets || [],
-        taDisposition: ann.ta_disposition || "Needs Review",
+        taDisposition: ann.ta_disposition || "Assess",
         taNote: ann.ta_note || "",
         buIncluded: fileBuIncluded,
         buRecipe: ex.bu_recipe || null,
@@ -751,7 +749,7 @@
       case "ai_note":
         return (row.aiNote || "").toLowerCase();
       case "ta_disposition":
-        return (row.taDisposition || "Needs Review").toLowerCase();
+        return (row.taDisposition || "Assess").toLowerCase();
       case "bu_recipe":
         return row.buIncluded ? 1 : 0;
       default:
@@ -871,7 +869,7 @@
 
   function renderTaDispositionCell(row, isArchived) {
     if (isArchived) {
-      return `<span class="badge badge-muted">${escapeHtml(row.taDisposition || "Needs Review")}</span>`;
+      return `<span class="badge badge-muted">${escapeHtml(row.taDisposition || "Assess")}</span>`;
     }
     const opts = TA_DISPOSITIONS.map(
       (opt) =>
@@ -879,7 +877,14 @@
           row.taDisposition === opt ? "selected" : ""
         }>${escapeHtml(opt)}</option>`
     ).join("");
-    return `<select class="cell-select ta-disposition-select" data-item-key="${escapeHtml(
+    const dispSelectClassMap = {
+      Assess: "ta-disp-assess",
+      Keep: "ta-disp-keep",
+      Skip: "ta-disp-skip",
+    };
+    const dispKey = row.taDisposition || "Assess";
+    const selectMod = dispSelectClassMap[dispKey] || "";
+    return `<select class="cell-select ta-disposition-select ${selectMod}" data-item-key="${escapeHtml(
       row.itemKey
     )}">${opts}</select>`;
   }
@@ -951,7 +956,7 @@
 
     const q = state.wpSearchQuery.trim().toLowerCase();
     const filtered = allRows.filter((row) => {
-      if (state.hideIgnored && (row.taDisposition === "Ignore" || (row.taDisposition === "Needs Review" && row.aiDisposition === "Ignore"))) {
+      if (state.hideIgnored && (row.taDisposition === "Skip" || (row.taDisposition === "Assess" && row.aiDisposition === "Ignore"))) {
         return false;
       }
       if (state.taDispositionFilter !== "ALL" && row.taDisposition !== state.taDispositionFilter) {
@@ -974,15 +979,22 @@
       return;
     }
 
+    const dispRowClassMap = {
+      Assess: "row-assess",
+      Keep: "row-keep",
+      Skip: "row-skip",
+    };
+
     $("workpaperTableBody").innerHTML = sorted
       .map((row) => {
         const chkCell =
           row.checklistNum != null
             ? `<strong>#${row.checklistNum}</strong>`
             : '<span class="muted">—</span>';
+        const rowClass = dispRowClassMap[row.taDisposition] || "";
 
         return `
-          <tr>
+          <tr${rowClass ? ` class="${rowClass}"` : ""}>
             <td style="text-align:center;white-space:nowrap;">${chkCell}</td>
             <td><span class="doc-type-tag">${escapeHtml(row.formCategory)}</span></td>
             <td>${renderSourceFileCell(row, isArchived)}</td>
@@ -1718,6 +1730,194 @@
   }
 
   // ===========================================================================
+  // CLIENT LOG MODAL -> TOP ANNOTATION (binder_note)
+  // ===========================================================================
+  function _setClientLogModalOpen(open) {
+    const modal = $("clientLogModal");
+    if (!modal) return;
+    const isOpen = Boolean(open);
+    modal.classList.toggle("hidden", !isOpen);
+    modal.style.display = isOpen ? "flex" : "none";
+  }
+
+  function _ensureClientLogModal() {
+    let modal = $("clientLogModal");
+    if (modal) return modal;
+
+    modal = document.createElement("div");
+    modal.id = "clientLogModal";
+    modal.className = "hidden";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.style.cssText =
+      "position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,0.55);" +
+      "display:none;align-items:center;justify-content:center;padding:16px;";
+    modal.innerHTML = [
+      '<div style="background:#fff;color:#0f172a;width:min(820px,96vw);max-height:85vh;',
+      'border-radius:8px;box-shadow:0 20px 50px rgba(0,0,0,0.3);display:flex;flex-direction:column;overflow:hidden;">',
+      '  <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #e2e8f0;">',
+      '    <div>',
+      '      <strong id="clientLogModalTitle">Client Discussion Log</strong>',
+      '      <div id="clientLogModalSub" class="muted" style="font-size:12px;"></div>',
+      '    </div>',
+      '    <button type="button" id="clientLogCloseBtn" class="btn btn-xs" aria-label="Close">&times;</button>',
+      '  </div>',
+      '  <div style="padding:10px 16px;border-bottom:1px solid #e2e8f0;display:flex;gap:8px;align-items:center;">',
+      '    <input type="search" id="clientLogFilterInput" placeholder="Filter rows..."',
+      '           style="flex:1;padding:6px 8px;border:1px solid #cbd5e1;border-radius:4px;font-size:13px;">',
+      '    <button type="button" id="clientLogSelectAllBtn" class="btn btn-xs">Select All</button>',
+      '    <button type="button" id="clientLogClearBtn" class="btn btn-xs">Clear</button>',
+      '  </div>',
+      '  <div id="clientLogBody" style="padding:12px 16px;overflow:auto;flex:1;">',
+      '    <div class="muted">Loading ClientLog...</div>',
+      '  </div>',
+      '  <div style="padding:10px 16px;border-top:1px solid #e2e8f0;display:flex;justify-content:flex-end;gap:8px;">',
+      '    <button type="button" id="clientLogCancelBtn" class="btn btn-sm">Cancel</button>',
+      '    <button type="button" id="clientLogApplyBtn" class="btn btn-sm btn-primary">Add to Top Annotation</button>',
+      '  </div>',
+      '</div>',
+    ].join("");
+    document.body.appendChild(modal);
+
+    const closeModal = () => _setClientLogModalOpen(false);
+    $("clientLogCloseBtn").addEventListener("click", closeModal);
+    $("clientLogCancelBtn").addEventListener("click", closeModal);
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeModal();
+    });
+
+    $("clientLogFilterInput").addEventListener("input", (e) => {
+      const q = (e.target.value || "").trim().toLowerCase();
+      modal.querySelectorAll("tbody tr[data-search]").forEach((tr) => {
+        const hay = tr.dataset.search || "";
+        tr.style.display = !q || hay.includes(q) ? "" : "none";
+      });
+    });
+
+    $("clientLogSelectAllBtn").addEventListener("click", () => {
+      modal.querySelectorAll("tbody tr").forEach((tr) => {
+        if (tr.style.display !== "none") {
+          const cb = tr.querySelector(".client-log-cb");
+          if (cb) cb.checked = true;
+        }
+      });
+    });
+
+    $("clientLogClearBtn").addEventListener("click", () => {
+      modal.querySelectorAll(".client-log-cb").forEach((cb) => {
+        cb.checked = false;
+      });
+    });
+
+    $("clientLogApplyBtn").addEventListener("click", () => {
+      const selected = Array.from(modal.querySelectorAll(".client-log-cb:checked"))
+        .map((cb) => (cb.dataset.tocLabel || "").trim())
+        .filter(Boolean);
+
+      if (selected.length === 0) {
+        showToast("Select at least one ClientLog row first.");
+        return;
+      }
+
+      const noteEl = $("binderNoteInput");
+      if (!noteEl) {
+        showToast("Binder note field not found.");
+        return;
+      }
+
+      const existing = (noteEl.value || "").trim();
+      const addition = selected.map((line) => `- ${line}`).join("\n");
+      const combined = existing ? `${existing}\n${addition}` : addition;
+
+      if (combined.length > 2000) {
+        noteEl.value = combined.slice(0, 2000);
+        showToast("Added log rows (trimmed to 2,000-char binder note limit).");
+      } else {
+        noteEl.value = combined;
+        showToast(`Added ${selected.length} log row(s) to top annotation.`);
+      }
+
+      closeModal();
+    });
+
+    return modal;
+  }
+
+  async function openClientLogModal() {
+    const ed = state.binderEditor;
+    const qboId = ed.qboId || (state.activeClient && state.activeClient.qbo_id);
+    const taxYear = ed.taxYear || (state.activeClient && state.activeClient.tax_year) || state.taxYear;
+    if (!qboId) {
+      showToast("No active client selected.");
+      return;
+    }
+
+    const modal = _ensureClientLogModal();
+    _setClientLogModalOpen(true);
+    $("clientLogFilterInput").value = "";
+    $("clientLogModalTitle").textContent = `Client Discussion Log \u2014 QBO #${qboId}`;
+    $("clientLogModalSub").textContent = `Tax Year ${taxYear}`;
+    $("clientLogBody").innerHTML = '<div class="muted">Loading ClientLog...</div>';
+
+    try {
+      const data = await apiGet("uber_api_client_log.cgi", {
+        qbo_id: qboId,
+        tax_year: taxYear,
+      });
+
+      const rows = Array.isArray(data.rows) ? data.rows : [];
+      $("clientLogModalSub").textContent =
+        `${data.client_name || `QBO #${qboId}`} - Sheet: ${data.sheet_name || "\u2014"} - ${rows.length} row(s)`;
+
+      if (rows.length === 0) {
+        $("clientLogBody").innerHTML =
+          '<div class="muted">No ClientLog rows found for this client.</div>';
+        return;
+      }
+
+      const bodyHtml = rows
+        .map((r) => {
+          const tocLabel =
+            r.toc_label ||
+            [r.tax_year, r.date, r.subject, r.notes].filter(Boolean).join(" \u2014 ");
+          const searchHay = escapeHtml(
+            `${r.tax_year || ""} ${r.date || ""} ${r.subject || ""} ${r.notes || ""}`.toLowerCase()
+          );
+          return `
+            <tr data-search="${searchHay}">
+              <td style="width:32px;text-align:center;">
+                <input type="checkbox" class="client-log-cb" data-toc-label="${escapeHtml(tocLabel)}">
+              </td>
+              <td style="white-space:nowrap;">${escapeHtml(r.tax_year || "\u2014")}</td>
+              <td style="white-space:nowrap;">${escapeHtml(r.date || "\u2014")}</td>
+              <td><strong>${escapeHtml(r.subject || "\u2014")}</strong></td>
+              <td>${escapeHtml(r.notes || "")}</td>
+            </tr>
+          `;
+        })
+        .join("");
+
+      $("clientLogBody").innerHTML = `
+        <table class="data-table" style="width:100%;border-collapse:collapse;font-size:12px;">
+          <thead>
+            <tr>
+              <th></th>
+              <th>Year</th>
+              <th>Date</th>
+              <th>Subject</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>${bodyHtml}</tbody>
+        </table>
+      `;
+    } catch (err) {
+      $("clientLogBody").innerHTML =
+        `<div class="muted">Failed to load ClientLog: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  // ===========================================================================
   // MUTATION HANDLERS (ANNOTATE, ALIAS, BU DISCARD, REFRESH, ARCHIVE)
   // ===========================================================================
   async function saveItemAnnotation(itemKey, patchObj, successMsg = "Saved workpaper update.") {
@@ -1965,6 +2165,9 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         setAssignPopoverOpen(false);
+        if ($("clientLogModal") && !$("clientLogModal").classList.contains("hidden")) {
+          _setClientLogModalOpen(false);
+        }
       }
     });
     $("saveWorkflowBtn").addEventListener("click", saveWorkflowAssignment);
@@ -2099,6 +2302,9 @@
     $("binderPreviewBtn").addEventListener("click", runBinderPreview);
     $("binderResetBtn").addEventListener("click", resetBinderOrder);
     $("binderSaveBtn").addEventListener("click", saveBinderRecipe);
+    if ($("openClientLogBtn")) {
+      $("openClientLogBtn").addEventListener("click", openClientLogModal);
+    }
 
     $("binderOrderList").addEventListener("click", (e) => {
       const upBtn = e.target.closest(".binder-move-up");

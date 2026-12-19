@@ -1007,12 +1007,14 @@ def execute_recipe_for_file(
 # =============================================================================
 # MASTER CONSOLIDATED BINDER COMPILER (COVER SHEET + TOC + OUTLINES)
 # =============================================================================
-def _sanitize_pdf_ascii(val: str) -> str:
+def _sanitize_pdf_ascii(val: str, preserve_newlines: bool = False) -> str:
     """
     Normalizes common typographic characters to ASCII and replaces any remaining
     non-ASCII characters so PyMuPDF Type1 base fonts (`helv`/`hebo`) never emit `?`.
     """
     text = str(val or "")
+    if preserve_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
     replacements = {
         "\u2014": "-",
         "\u2013": "-",
@@ -1022,12 +1024,13 @@ def _sanitize_pdf_ascii(val: str) -> str:
         "\u201c": '"',
         "\u201d": '"',
         "\u2026": "...",
-        "\u2022": "|",
+        "\u2022": "-",
         "\u00a0": " ",
     }
     for src_ch, dst_ch in replacements.items():
         text = text.replace(src_ch, dst_ch)
-    return re.sub(r"[^\x20-\x7E]", "?", text)
+    pattern = r"[^\n\x20-\x7E]" if preserve_newlines else r"[^\x20-\x7E]"
+    return re.sub(pattern, "?", text)
 
 
 def _truncate_text(val: str, max_chars: int) -> str:
@@ -1137,12 +1140,15 @@ def _build_cover_toc_pdf(
     )
     y += 26.0
 
-    clean_note = _sanitize_pdf_ascii((binder_note or "").strip())
+    clean_note = _sanitize_pdf_ascii((binder_note or "").strip(), preserve_newlines=True)
     if clean_note:
         note_lines = _estimate_wrapped_line_count(
-            [clean_note], max_width=(pw - 2 * margin_x - 16.0), fontname="helv", fontsize=8.5
+            clean_note.splitlines() or [clean_note],
+            max_width=(pw - 2 * margin_x - 16.0),
+            fontname="helv",
+            fontsize=8.5,
         )
-        note_h = min(140.0, max(34.0, note_lines * 11.5 + 18.0))
+        note_h = min(220.0, max(34.0, note_lines * 11.5 + 18.0))
         note_box = fitz.Rect(margin_x, y, pw - margin_x, y + note_h)
         ns = page.new_shape()
         ns.draw_rect(note_box)

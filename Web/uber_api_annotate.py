@@ -192,7 +192,7 @@ def main() -> None:
                 if "ta_disposition" in item_update:
                     raw_disp = item_update["ta_disposition"]
                     if raw_disp is None or str(raw_disp).strip() == "":
-                        ta_disposition = "Needs Review"
+                        ta_disposition = "Assess"
                     else:
                         ta_disposition = str(raw_disp).strip()
                         if ta_disposition not in VALID_TA_DISPOSITIONS:
@@ -202,7 +202,7 @@ def main() -> None:
                             )
                             return
                 else:
-                    ta_disposition = existing["ta_disposition"] if existing else "Needs Review"
+                    ta_disposition = existing["ta_disposition"] if existing else "Assess"
 
                 if "ta_note" in item_update:
                     ta_note = str(item_update["ta_note"] or "").strip()[:2000]

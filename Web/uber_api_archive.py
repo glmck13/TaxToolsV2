@@ -77,17 +77,14 @@ def _render_file_links_html(files: List[dict], is_superseded: bool = False) -> s
 
 
 def _ta_disposition_badge(ann: dict) -> str:
-    ta_disp = ann.get("ta_disposition") or "Needs Review"
-    cls = {
-        "Include": "badge-ready",
-        "Waived / N/A": "badge-startable",
-        "Missing / Partial": "badge-blocked",
-        "Ignore": "badge-muted",
-    }.get(ta_disp, "badge-pending")
-    updated_by = (ann.get("updated_by") or "").strip()
-    suffix = f" ({_esc(updated_by)})" if (updated_by and ta_disp != "Needs Review") else ""
-    bu_flag = ' <span class="badge badge-ready">BU</span>' if ann.get("bu_included") else ""
-    return f'<span class="badge {cls}">{_esc(ta_disp)}{suffix}</span>{bu_flag}'
+    ta_disp = ann.get("ta_disposition") or "Assess"
+    badge_map = {
+        "Keep": "badge-ready",
+        "Skip": "badge-muted",
+        "Assess": "badge-startable",
+    }
+    cls = badge_map.get(ta_disp, "badge-muted")
+    return f'<span class="badge {cls}">{html.escape(ta_disp)}</span>'
 
 
 def render_archival_workpaper_html(

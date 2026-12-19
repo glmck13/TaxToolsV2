@@ -59,14 +59,9 @@ _CURRENCY_RE = re.compile(
 
 
 def _ta_to_effective_status(ta_disposition: str, ai_status: str) -> str:
-    """Maps a TA disposition onto the slot effective status when triaged."""
-    if ta_disposition == "Include":
+    if ta_disposition == "Keep":
         return "Matched"
-    if ta_disposition == "Waived / N/A":
-        return "Waived_NA"
-    if ta_disposition == "Missing / Partial":
-        return "Partial"
-    if ta_disposition == "Ignore":
+    if ta_disposition == "Skip":
         return "Ignore"
     return ai_status
 
@@ -106,10 +101,10 @@ def _compute_financial_rollup(merged_slots: List[dict], merged_extras: List[dict
 
     for ex in merged_extras:
         ann = ex.get("annotation") or {}
-        ta_disp = ann.get("ta_disposition") or "Needs Review"
-        if ta_disp == "Ignore":
+        ta_disp = ann.get("ta_disposition") or "Assess"
+        if ta_disp == "Skip":
             continue
-        if ta_disp == "Include" or (ex.get("preparer_bucket") or "") in {
+        if ta_disp == "Keep" or (ex.get("preparer_bucket") or "") in {
             "Tax_Supporting",
             "Medical_Itemized",
         }:
@@ -410,7 +405,7 @@ def build_merged_client_payload(
     }
     ann_by_key: Dict[str, dict] = {
         row["item_key"]: {
-            "ta_disposition": row["ta_disposition"] or "Needs Review",
+            "ta_disposition": row["ta_disposition"] or "Assess",
             "ta_note": row["ta_note"] or "",
             "bu_included": bool(row["bu_included"]),
             "updated_by": row["updated_by"],
@@ -420,7 +415,7 @@ def build_merged_client_payload(
     }
 
     default_ann = {
-        "ta_disposition": "Needs Review",
+        "ta_disposition": "Assess",
         "ta_note": "",
         "bu_included": False,
         "updated_by": None,

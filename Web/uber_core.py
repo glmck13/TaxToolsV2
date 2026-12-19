@@ -42,11 +42,9 @@ VALID_READINESS_TIERS = {
 }
 
 VALID_TA_DISPOSITIONS = {
-    "Needs Review",
-    "Include",
-    "Missing / Partial",
-    "Waived / N/A",
-    "Ignore",
+    "Assess",
+    "Keep",
+    "Skip",
 }
 
 VALID_SOURCE_TYPES = {
@@ -527,16 +525,14 @@ def evaluate_readiness(
 
 def _ta_disposition_to_effective_status(
     ta_disposition: Optional[str],
-    fallback_status: str,
+    ai_status: str,
 ) -> str:
     disp = (ta_disposition or "").strip()
-    if disp == "Include":
+    if disp == "Keep":
         return "Matched"
-    if disp == "Waived / N/A":
-        return "Waived_NA"
-    if disp == "Missing / Partial":
-        return "Partial" if fallback_status == "Partial" else "Missing"
-    return fallback_status
+    if disp == "Skip":
+        return "Ignore"
+    return ai_status
 
 
 def recompute_effective_reconciliation_stats(
@@ -562,7 +558,7 @@ def recompute_effective_reconciliation_stats(
         """
         SELECT item_key, ta_disposition
         FROM preparer_annotations
-        WHERE qbo_id = ? AND tax_year = ? AND ta_disposition <> 'Needs Review'
+        WHERE qbo_id = ? AND tax_year = ? AND ta_disposition <> 'Assess'
         """,
         (qbo_id, tax_year),
     ).fetchall()
@@ -748,8 +744,8 @@ CREATE TABLE IF NOT EXISTS preparer_annotations (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
     item_key TEXT NOT NULL,
-    ta_disposition TEXT NOT NULL DEFAULT 'Needs Review'
-        CHECK (ta_disposition IN ('Needs Review', 'Include', 'Missing / Partial', 'Waived / N/A', 'Ignore')),
+    ta_disposition TEXT NOT NULL DEFAULT 'Assess'
+        CHECK (ta_disposition IN ('Assess', 'Keep', 'Skip')),
     ta_note TEXT NOT NULL DEFAULT '',
     bu_included INTEGER NOT NULL DEFAULT 0 CHECK (bu_included IN (0, 1)),
     updated_by TEXT NOT NULL,
