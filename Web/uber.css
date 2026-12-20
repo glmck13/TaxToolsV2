@@ -782,8 +782,8 @@ textarea:focus {
 }
 
 .bu-btn-active {
-  background: var(--ready-bg);
-  border-color: #86efac;
+  /* background: var(--ready-bg); */
+  /* border-color: #86efac; */
   color: var(--ready-fg);
   font-weight: 600;
 }

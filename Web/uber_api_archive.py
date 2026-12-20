@@ -132,7 +132,6 @@ def render_archival_workpaper_html(
         eff_status = s.get("effective_status") or s.get("ai_status") or "Missing"
         status_cls = {
             "Matched": "badge-ready",
-            "Waived_NA": "badge-startable",
             "Partial": "badge-startable",
             "Ignore": "badge-muted",
         }.get(eff_status, "badge-blocked")
@@ -171,6 +170,12 @@ def render_archival_workpaper_html(
     extra_rows = []
     for ex in extras:
         ann = ex.get("annotation") or {}
+        manual_num = ann.get("manual_checklist_num")
+        num_html = (
+            f"<strong>#{int(manual_num)}</strong>"
+            if isinstance(manual_num, int) and not isinstance(manual_num, bool) and manual_num > 0
+            else '<span class="muted">—</span>'
+        )
         url = ex.get("sp_url")
         fp = ex.get("file_path") or ""
         link_html = (
@@ -192,6 +197,7 @@ def render_archival_workpaper_html(
         extra_rows.append(
             f"""
             <tr>
+              <td>{num_html}</td>
               <td><span class="doc-type-tag">{_esc(ex.get("preparer_bucket"))}</span>{flag_html}</td>
               <td>{link_html}</td>
               <td>
@@ -260,6 +266,7 @@ body {{ background: #ffffff; padding: 24px; }}
     <table class="data-table">
       <thead>
         <tr>
+          <th>#</th>
           <th>Category</th>
           <th>SharePoint File</th>
           <th>Summary, Nuggets &amp; TA Notes</th>
@@ -267,7 +274,7 @@ body {{ background: #ffffff; padding: 24px; }}
         </tr>
       </thead>
       <tbody>
-        {"".join(extra_rows) if extra_rows else '<tr><td colspan="4">No extra uploads recorded.</td></tr>'}
+        {"".join(extra_rows) if extra_rows else '<tr><td colspan="5">No extra uploads recorded.</td></tr>'}
       </tbody>
     </table>
   </div>

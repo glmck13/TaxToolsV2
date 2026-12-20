@@ -7,10 +7,11 @@ Handles:
   1. `workflow_update`: updating `lifecycle_stage` (Intake, Ready_For_Prep, In_Prep, Review)
      and/or `assigned_preparer` (note: transitioning to `Filed_Archived` must go through
      `uber_api_archive.py` so the historical SharePoint HTML snapshot is generated).
-  2. `item_update`: upserting `ta_disposition`, `ta_note`, and `bu_included` in
-     `preparer_annotations` keyed by `slot:<index>` or `extra:<rel_path>[#p<page>]`,
-     recomputing materialized `client_reconciliations` summary counts, and
-     auto-promoting `Intake` -> `Ready_For_Prep` if a disposition change clears blockers.
+  2. `item_update`: upserting `ta_disposition`, `ta_note`, `bu_included`, and optional
+     `manual_checklist_num` in `preparer_annotations` keyed by `slot:<index>` or
+     `extra:<rel_path>[#p<page>]`, recomputing materialized `client_reconciliations`
+     summary counts, and auto-promoting `Intake` -> `Ready_For_Prep` if a disposition
+     change clears blockers.
   3. `alias_update`: upserting or deleting a virtual display alias in `file_aliases`
      keyed by `(qbo_id, tax_year, sp_unique_id)`.
 
@@ -40,6 +41,29 @@ from uber_core import (
 )
 
 ITEM_KEY_PATTERN = re.compile(r"^(?:slot:\d+|extra:.+)$")
+DIGITS_PATTERN = re.compile(r"^\d+$")
+
+
+def _parse_manual_checklist_num(raw_val: object) -> Optional[int]:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, bool):
+        raise ValueError("manual_checklist_num must be a positive integer or null.")
+    if isinstance(raw_val, int):
+        if raw_val <= 0:
+            raise ValueError("manual_checklist_num must be a positive integer.")
+        return raw_val
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if not stripped:
+            return None
+        if not DIGITS_PATTERN.match(stripped):
+            raise ValueError("manual_checklist_num must be a positive integer.")
+        parsed = int(stripped)
+        if parsed <= 0:
+            raise ValueError("manual_checklist_num must be a positive integer.")
+        return parsed
+    raise ValueError("manual_checklist_num must be a positive integer or null.")
 
 
 def _sync_effective_stats_and_stage(
@@ -182,7 +206,7 @@ def main() -> None:
 
                 existing = conn.execute(
                     """
-                    SELECT ta_disposition, ta_note, bu_included
+                    SELECT ta_disposition, ta_note, bu_included, manual_checklist_num
                     FROM preparer_annotations
                     WHERE qbo_id = ? AND tax_year = ? AND item_key = ?
                     """,
@@ -214,16 +238,36 @@ def main() -> None:
                 else:
                     bu_included = int(existing["bu_included"]) if existing else 0
 
+                if "manual_checklist_num" in item_update:
+                    try:
+                        manual_checklist_num = _parse_manual_checklist_num(
+                            item_update["manual_checklist_num"]
+                        )
+                    except ValueError as e:
+                        send_error(str(e), status_code=400)
+                        return
+                    if item_key.startswith("slot:") and manual_checklist_num is not None:
+                        send_error(
+                            "manual_checklist_num cannot be set on checklist slot items.",
+                            status_code=400,
+                        )
+                        return
+                else:
+                    manual_checklist_num = (
+                        existing["manual_checklist_num"] if existing else None
+                    )
+
                 conn.execute(
                     """
                     INSERT INTO preparer_annotations
                         (qbo_id, tax_year, item_key, ta_disposition, ta_note,
-                         bu_included, updated_by, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                         bu_included, manual_checklist_num, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
                         ta_disposition = excluded.ta_disposition,
                         ta_note = excluded.ta_note,
                         bu_included = excluded.bu_included,
+                        manual_checklist_num = excluded.manual_checklist_num,
                         updated_by = excluded.updated_by,
                         updated_at = excluded.updated_at
                     """,
@@ -234,19 +278,21 @@ def main() -> None:
                         ta_disposition,
                         ta_note,
                         bu_included,
+                        manual_checklist_num,
                         actor,
                         now_iso,
                     ),
                 )
 
-                if "ta_disposition" in item_update:
-                    auto_promoted = _sync_effective_stats_and_stage(
-                        conn,
-                        qbo_id,
-                        tax_year,
-                        now_iso,
-                        allow_stage_promote=not explicit_stage_set,
-                    )
+                auto_promoted = _sync_effective_stats_and_stage(
+                    conn,
+                    qbo_id,
+                    tax_year,
+                    now_iso,
+                    allow_stage_promote=(
+                        not explicit_stage_set and "ta_disposition" in item_update
+                    ),
+                )
 
             if isinstance(alias_update, dict):
                 sp_unique_id = normalize_sp_unique_id(alias_update.get("sp_unique_id"))

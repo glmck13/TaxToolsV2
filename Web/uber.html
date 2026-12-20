@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BU Portal</title>
-  <link rel="stylesheet" href="/css/uber.css?v=1.6">
+  <link rel="stylesheet" href="/css/uber.css?v=2.0">
 </head>
 <body>
   <header class="topbar">
@@ -169,7 +169,7 @@
         <div class="toolbar">
           <h3 style="margin:0;">Workpaper Documents (<span id="workpaperCountLabel">0</span>)</h3>
           <div class="toolbar-right no-print">
-            <input id="workpaperSearchInput" type="text" placeholder="Filter form, file, or note..." size="26">
+            <input id="workpaperSearchInput" type="text" placeholder="Filter form, file, #, or note..." size="26">
             <select id="taDispositionFilter">
               <option value="ALL">All TA Dispositions</option>
               <option value="Assess">Assess</option>
@@ -184,7 +184,7 @@
         <table class="data-table" id="workpaperTable">
           <thead>
             <tr>
-              <th class="sortable" data-wp-sort="checklist_num" title="Checklist #" style="width:42px;text-align:center;white-space:nowrap;">#</th>
+              <th class="sortable" data-wp-sort="checklist_num" title="Checklist # (manual on extras)" style="width:64px;text-align:center;white-space:nowrap;">#</th>
               <th class="sortable" data-wp-sort="form_category" style="width:140px;">Form/Category <span class="sort-indicator"></span></th>
               <th class="sortable" data-wp-sort="source_file">Source File <span class="sort-indicator"></span></th>
               <th class="sortable" data-wp-sort="ai_disposition" style="width:130px;">AI Disposition <span class="sort-indicator"></span></th>
@@ -335,6 +335,6 @@
   </section>
 
   <div id="toast" class="toast"></div>
-  <script src="/js/uber.js?v=1.6"></script>
+  <script src="/js/uber.js?v=2.0"></script>
 </body>
 </html>

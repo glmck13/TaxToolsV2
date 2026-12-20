@@ -107,6 +107,15 @@
     return `extra:${filePath}`;
   }
 
+  function normalizePositiveChecklistNum(rawVal) {
+    if (rawVal === null || rawVal === undefined || rawVal === "") return null;
+    if (typeof rawVal === "boolean") return null;
+    const str = String(rawVal).trim();
+    if (!/^[1-9]\d*$/.test(str)) return null;
+    const n = Number(str);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+
   function buildBuTabUrl(qboId, taxYear, itemKey, relPath) {
     const params = new URLSearchParams({
       client: qboId,
@@ -656,6 +665,7 @@
         rows.push({
           itemKey,
           checklistNum: slotNum,
+          manualChecklistNum: null,
           formCategory: formCat,
           relPath: "",
           spUniqueId: "",
@@ -683,6 +693,7 @@
           rows.push({
             itemKey,
             checklistNum: slotNum,
+            manualChecklistNum: null,
             formCategory: formCat,
             relPath: rp,
             spUniqueId: mf.sp_unique_id || "",
@@ -705,6 +716,7 @@
 
     for (const ex of clientData.extra_uploads || []) {
       const ann = ex.annotation || {};
+      const manualNum = normalizePositiveChecklistNum(ann.manual_checklist_num);
       const rp = ex.file_path || "";
       const itemKey = buildExtraItemKey(rp, ex.page);
       const label = ex.page ? `${rp} (p. ${ex.page})` : rp;
@@ -715,6 +727,7 @@
       rows.push({
         itemKey,
         checklistNum: null,
+        manualChecklistNum: manualNum,
         formCategory: formatBucketLabel(ex.preparer_bucket),
         relPath: rp,
         spUniqueId: ex.sp_unique_id || "",
@@ -736,10 +749,39 @@
     return rows;
   }
 
+  function buildChecklistNumOverlapMap(allRows) {
+    const slotNums = new Set();
+    const manualKeyCounts = new Map();
+
+    for (const row of allRows) {
+      if (row.checklistNum != null) {
+        slotNums.add(Number(row.checklistNum));
+      } else if (row.manualChecklistNum != null) {
+        const n = Number(row.manualChecklistNum);
+        manualKeyCounts.set(n, (manualKeyCounts.get(n) || 0) + 1);
+      }
+    }
+
+    const warningsByKey = new Map();
+    for (const row of allRows) {
+      if (row.checklistNum != null || row.manualChecklistNum == null) continue;
+      const n = Number(row.manualChecklistNum);
+      const warnings = [];
+      if (slotNums.has(n)) warnings.push(`Matches AI #${n}`);
+      if ((manualKeyCounts.get(n) || 0) > 1) warnings.push(`Dup #${n}`);
+      if (warnings.length > 0) {
+        warningsByKey.set(row.itemKey, warnings.join(" · "));
+      }
+    }
+    return warningsByKey;
+  }
+
   function getWorkpaperSortValue(row, col) {
     switch (col) {
-      case "checklist_num":
-        return row.checklistNum == null ? null : Number(row.checklistNum);
+      case "checklist_num": {
+        const effective = row.checklistNum ?? row.manualChecklistNum;
+        return effective == null ? null : Number(effective);
+      }
       case "form_category":
         return (row.formCategory || "").toLowerCase();
       case "source_file":
@@ -777,8 +819,8 @@
         if (cmp !== 0) return cmp * dir;
       }
 
-      const numA = a.checklistNum ?? 999999;
-      const numB = b.checklistNum ?? 999999;
+      const numA = a.checklistNum ?? a.manualChecklistNum ?? 999999;
+      const numB = b.checklistNum ?? b.manualChecklistNum ?? 999999;
       if (numA !== numB) return numA - numB;
       return (a.sourceLabel || "").localeCompare(b.sourceLabel || "");
     });
@@ -791,6 +833,39 @@
         th.classList.add(state.wpSortDir === "desc" ? "sort-desc" : "sort-asc");
       }
     });
+  }
+
+  function renderChecklistNumCell(row, isArchived, overlapWarning = "") {
+    if (row.checklistNum != null) {
+      return `<strong>#${row.checklistNum}</strong>`;
+    }
+
+    const manualVal = row.manualChecklistNum != null ? String(row.manualChecklistNum) : "";
+    if (isArchived) {
+      return manualVal
+        ? `<strong>#${escapeHtml(manualVal)}</strong>`
+        : '<span class="muted">—</span>';
+    }
+
+    const warnAttr = overlapWarning
+      ? ` title="${escapeHtml(overlapWarning)}" style="width:52px;text-align:center;border-color:#d97706;background:#fffbeb;"`
+      : ' title="Manual checklist # (blank for —)" style="width:52px;text-align:center;"';
+
+    const warnBadge = overlapWarning
+      ? `<div class="muted" style="font-size:10px;color:#b45309;line-height:1.1;margin-top:2px;">${escapeHtml(
+          overlapWarning
+        )}</div>`
+      : "";
+
+    return `
+      <input type="number" min="1" step="1" class="cell-input manual-num-input"
+        data-item-key="${escapeHtml(row.itemKey)}"
+        data-orig-num="${escapeHtml(manualVal)}"
+        value="${escapeHtml(manualVal)}"
+        placeholder="—"
+        aria-label="Manual checklist number"${warnAttr}>
+      ${warnBadge}
+    `;
   }
 
   function renderSourceFileCell(row, isArchived = false) {
@@ -952,6 +1027,7 @@
     updateWorkpaperSortHeaders();
 
     const allRows = flattenClientWorkpaperRows(c);
+    const overlapMap = buildChecklistNumOverlapMap(allRows);
     $("workpaperCountLabel").textContent = allRows.length;
 
     const q = state.wpSearchQuery.trim().toLowerCase();
@@ -963,7 +1039,13 @@
         return false;
       }
       if (q) {
-        const hay = `${row.checklistNum ?? ""} ${row.formCategory} ${row.displayName} ${row.sourceLabel} ${
+        const numStr =
+          row.checklistNum != null
+            ? `#${row.checklistNum} ${row.checklistNum}`
+            : row.manualChecklistNum != null
+            ? `#${row.manualChecklistNum} ${row.manualChecklistNum}`
+            : "";
+        const hay = `${numStr} ${row.formCategory} ${row.displayName} ${row.sourceLabel} ${
           row.suggestedFilename
         } ${row.aiDisposition} ${row.aiNote} ${row.taDisposition} ${row.taNote}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -987,10 +1069,7 @@
 
     $("workpaperTableBody").innerHTML = sorted
       .map((row) => {
-        const chkCell =
-          row.checklistNum != null
-            ? `<strong>#${row.checklistNum}</strong>`
-            : '<span class="muted">—</span>';
+        const chkCell = renderChecklistNumCell(row, isArchived, overlapMap.get(row.itemKey) || "");
         const rowClass = dispRowClassMap[row.taDisposition] || "";
 
         return `
@@ -1935,7 +2014,27 @@
       await openClientView(state.activeClient.qbo_id, false);
     } catch (err) {
       showToast(`Error: ${err.message}`);
+      await openClientView(state.activeClient.qbo_id, false);
     }
+  }
+
+  function saveManualChecklistNum(inputEl) {
+    const orig = (inputEl.dataset.origNum || "").trim();
+    const raw = (inputEl.value || "").trim();
+    if (raw === orig) return;
+
+    let nextNum = null;
+    if (raw !== "") {
+      nextNum = normalizePositiveChecklistNum(raw);
+      if (nextNum === null) {
+        inputEl.value = orig;
+        showToast("Checklist # must be a positive whole number (or blank for —).");
+        return;
+      }
+    }
+
+    const msg = nextNum == null ? "Cleared manual checklist #." : `Set checklist #${nextNum}.`;
+    saveItemAnnotation(inputEl.dataset.itemKey, { manual_checklist_num: nextNum }, msg);
   }
 
   async function saveFileAlias(spUniqueId, displayName, successMsg = "Updated virtual display name.") {
@@ -2218,6 +2317,8 @@
         if (el.value !== orig) {
           saveItemAnnotation(el.dataset.itemKey, { ta_note: el.value }, "Saved TA Note.");
         }
+      } else if (el.classList.contains("manual-num-input")) {
+        saveManualChecklistNum(el);
       }
     });
 
@@ -2225,6 +2326,9 @@
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target.classList.contains("ta-note-input")) {
         e.preventDefault();
         e.target.blur();
+      } else if (e.key === "Enter" && e.target.classList.contains("manual-num-input")) {
+        e.preventDefault();
+        saveManualChecklistNum(e.target);
       }
     });
 

@@ -455,7 +455,7 @@ def evaluate_readiness(
 ) -> Tuple[str, int]:
     """
     Evaluates checklist_results to determine whether a TA preparer can begin work:
-      - 'Ready':          0 unresolved slots (all Matched or Waived_NA)
+      - 'Ready':          0 unresolved slots (all Matched or Ignore)
       - 'Prep_Startable': All Hard Blockers resolved, >= 1 slot matched (or relevant
                           supporting upload present for synthetic checklists), only
                           Soft Deductions / synthetic baseline items open
@@ -488,7 +488,7 @@ def evaluate_readiness(
 
     for slot in checklist_results:
         status = slot.get("effective_status") or slot.get("status") or "Missing"
-        if status in ("Matched", "Waived_NA"):
+        if status in ("Matched", "Ignore"):
             matched_or_waived += 1
             continue
 
@@ -526,10 +526,11 @@ def evaluate_readiness(
 def _ta_disposition_to_effective_status(
     ta_disposition: Optional[str],
     ai_status: str,
+    has_files: bool = True,
 ) -> str:
     disp = (ta_disposition or "").strip()
     if disp == "Keep":
-        return "Matched"
+        return "Matched" if has_files else ai_status
     if disp == "Skip":
         return "Ignore"
     return ai_status
@@ -564,6 +565,7 @@ def recompute_effective_reconciliation_stats(
     ).fetchall()
 
     slot_dispositions: Dict[int, str] = {}
+    extra_dispositions: Dict[str, str] = {}
     for a in ann_rows:
         key = a["item_key"] or ""
         td = a["ta_disposition"]
@@ -572,6 +574,8 @@ def recompute_effective_reconciliation_stats(
                 slot_dispositions[int(key.split(":", 1)[1])] = td
             except (ValueError, IndexError):
                 continue
+        elif key.startswith("extra:"):
+            extra_dispositions[key] = td
 
     try:
         recon = json.loads(recon_row["reconciliation_json"])
@@ -586,11 +590,23 @@ def recompute_effective_reconciliation_stats(
     for s in slots:
         idx = int(s["slot_index"])
         base_status = s.get("status") or "Missing"
+        has_files = bool(s.get("matched_files"))
         s["effective_status"] = _ta_disposition_to_effective_status(
-            slot_dispositions.get(idx), base_status
+            slot_dispositions.get(idx),
+            base_status,
+            has_files=has_files,
         )
 
-    extras = list(recon.get("extra_or_unmatched_uploads") or [])
+    extras = []
+    for ex in recon.get("extra_or_unmatched_uploads") or []:
+        item = dict(ex)
+        fp = item.get("file_path") or ""
+        pg = normalize_extra_page(item.get("page"))
+        key = build_extra_item_key(fp, pg)
+        disp = extra_dispositions.get(key) or extra_dispositions.get(f"extra:{fp}")
+        if disp == "Skip":
+            item["effective_bucket"] = "Ignored"
+        extras.append(item)
 
     readiness_tier, blocker_count = evaluate_readiness(
         slots,
@@ -600,7 +616,7 @@ def recompute_effective_reconciliation_stats(
 
     total_slots = len(slots)
     matched_count = sum(
-        1 for s in slots if s["effective_status"] in ("Matched", "Waived_NA")
+        1 for s in slots if s["effective_status"] in ("Matched", "Ignore")
     )
     partial_count = sum(1 for s in slots if s["effective_status"] == "Partial")
     missing_count = sum(
@@ -738,7 +754,7 @@ CREATE TABLE IF NOT EXISTS client_workflow (
 CREATE INDEX IF NOT EXISTS idx_workflow_queue
 ON client_workflow (tax_year, refresh_pending, pa_event_pending, lifecycle_stage);
 
--- 4. CGI-owned: TA disposition, TA note, and BU inclusion per workpaper item
+-- 4. CGI-owned: TA disposition, TA note, BU inclusion, and optional manual checklist #
 --    item_key format: 'slot:<slot_index>' or 'extra:<file_path>[#p<page>]'
 CREATE TABLE IF NOT EXISTS preparer_annotations (
     qbo_id TEXT NOT NULL,
@@ -748,6 +764,7 @@ CREATE TABLE IF NOT EXISTS preparer_annotations (
         CHECK (ta_disposition IN ('Assess', 'Keep', 'Skip')),
     ta_note TEXT NOT NULL DEFAULT '',
     bu_included INTEGER NOT NULL DEFAULT 0 CHECK (bu_included IN (0, 1)),
+    manual_checklist_num INTEGER NULL CHECK (manual_checklist_num IS NULL OR manual_checklist_num > 0),
     updated_by TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (qbo_id, tax_year, item_key),

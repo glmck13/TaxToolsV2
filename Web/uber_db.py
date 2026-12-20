@@ -308,7 +308,8 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
     ).fetchall()
     annots = conn.execute(
         """
-        SELECT item_key, ta_disposition, ta_note, bu_included, updated_by, updated_at
+        SELECT item_key, ta_disposition, ta_note, bu_included, manual_checklist_num,
+               updated_by, updated_at
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ?
         ORDER BY item_key ASC;
@@ -368,8 +369,9 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
 
     print(f"\n=== PREPARER ANNOTATIONS ({len(annots)}) ===")
     for a in annots:
+        num_str = f"#{a['manual_checklist_num']}" if a["manual_checklist_num"] is not None else "#-"
         print(
-            f"  {a['item_key']} | ta_disposition={a['ta_disposition']} | "
+            f"  {a['item_key']} | {num_str:<4} | ta_disposition={a['ta_disposition']} | "
             f"bu_included={a['bu_included']} | ta_note={a['ta_note']!r} ({a['updated_by']})"
         )
 
@@ -487,7 +489,8 @@ def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Non
     require_engaged(conn, qbo_id, tax_year)
     rows = conn.execute(
         """
-        SELECT item_key, ta_disposition, ta_note, bu_included, updated_by, updated_at
+        SELECT item_key, ta_disposition, ta_note, bu_included, manual_checklist_num,
+               updated_by, updated_at
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ?
         ORDER BY item_key ASC;
@@ -501,8 +504,9 @@ def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Non
 
     print(f"Preparer annotations for ({qbo_id}, {tax_year}): {len(rows)} row(s)")
     for a in rows:
+        num_str = f"#{a['manual_checklist_num']}" if a["manual_checklist_num"] is not None else "#-"
         print(
-            f"  {a['item_key']:<28} ta_disposition={a['ta_disposition']:<18} | "
+            f"  {a['item_key']:<28} {num_str:<4} | ta_disposition={a['ta_disposition']:<18} | "
             f"bu={a['bu_included']} | ta_note={a['ta_note']!r} "
             f"[{a['updated_by']} @ {a['updated_at']}]"
         )
@@ -751,11 +755,21 @@ def cmd_set_annotation(
     ta_disposition: Optional[str],
     ta_note: Optional[str],
     bu_included: Optional[int],
+    manual_checklist_num: Optional[int],
+    clear_checklist_num: bool,
     actor: str,
 ) -> None:
     require_engaged(conn, qbo_id, tax_year)
     if not is_valid_item_key(item_key):
         die("item_key must start with 'slot:' (e.g. 'slot:0') or 'extra:' (e.g. 'extra:2026/foo.pdf').")
+
+    if manual_checklist_num is not None and clear_checklist_num:
+        die("Cannot pass both --checklist-num and --clear-checklist-num.")
+    if manual_checklist_num is not None:
+        if not item_key.startswith("extra:"):
+            die("--checklist-num is only supported for 'extra:' items, not 'slot:' items.")
+        if manual_checklist_num <= 0:
+            die("--checklist-num must be a positive integer.")
 
     clean_disp: Optional[str] = None
     if ta_disposition is not None:
@@ -769,7 +783,7 @@ def cmd_set_annotation(
 
     existing = conn.execute(
         """
-        SELECT ta_disposition, ta_note, bu_included
+        SELECT ta_disposition, ta_note, bu_included, manual_checklist_num
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ? AND item_key = ?;
         """,
@@ -785,27 +799,38 @@ def cmd_set_annotation(
     final_bu = (
         bu_included if bu_included is not None else (int(existing["bu_included"]) if existing else 0)
     )
+    if clear_checklist_num:
+        final_num = None
+    elif manual_checklist_num is not None:
+        final_num = manual_checklist_num
+    elif existing is not None:
+        final_num = existing["manual_checklist_num"]
+    else:
+        final_num = None
 
     now = utc_now_iso()
     with conn:
         conn.execute(
             """
             INSERT INTO preparer_annotations
-                (qbo_id, tax_year, item_key, ta_disposition, ta_note, bu_included, updated_by, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (qbo_id, tax_year, item_key, ta_disposition, ta_note, bu_included,
+                 manual_checklist_num, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
                 ta_disposition = excluded.ta_disposition,
                 ta_note = excluded.ta_note,
                 bu_included = excluded.bu_included,
+                manual_checklist_num = excluded.manual_checklist_num,
                 updated_by = excluded.updated_by,
                 updated_at = excluded.updated_at;
             """,
-            (qbo_id, tax_year, item_key, final_disp, final_note, final_bu, actor, now),
+            (qbo_id, tax_year, item_key, final_disp, final_note, final_bu, final_num, actor, now),
         )
         recompute_effective_reconciliation_stats(conn, qbo_id, tax_year)
     print(
         f"[OK] Saved annotation ({qbo_id}, {tax_year}, {item_key!r}): "
-        f"ta_disposition={final_disp!r}, bu_included={final_bu}, ta_note={final_note!r}"
+        f"ta_disposition={final_disp!r}, bu_included={final_bu}, "
+        f"manual_checklist_num={final_num}, ta_note={final_note!r}"
     )
 
 
@@ -1054,6 +1079,16 @@ def main() -> None:
     p_set_ann.add_argument("--disposition", help="Set ta_disposition")
     p_set_ann.add_argument("--note", help="Set ta_note text")
     p_set_ann.add_argument("--bu", type=int, choices=[0, 1], help="Set bu_included (0 or 1)")
+    p_set_ann.add_argument(
+        "--checklist-num",
+        type=int,
+        help="Set manual_checklist_num (positive int, extra: items only)",
+    )
+    p_set_ann.add_argument(
+        "--clear-checklist-num",
+        action="store_true",
+        help="Clear manual_checklist_num to NULL",
+    )
     p_set_ann.add_argument("--actor", default="cli", help="Actor attribution (default: 'cli')")
 
     p_clr_ann = sub.add_parser("clear-annotation", help="Delete preparer_annotations row(s)")
@@ -1143,6 +1178,8 @@ def main() -> None:
                 args.disposition,
                 args.note,
                 args.bu,
+                args.checklist_num,
+                args.clear_checklist_num,
                 args.actor.strip() or "cli",
             )
         elif args.cmd == "clear-annotation":

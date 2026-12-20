@@ -1075,6 +1075,25 @@ def _extract_form_tag(slot_ctx: Dict[str, Any], bookmark_title: str) -> str:
     return "-"
 
 
+def _resolve_checklist_ref(item_key: str, manual_num: Any) -> str:
+    """
+    Resolves the TOC `Chk #` reference for an included recipe:
+      1. Authoritative `preparer_annotations.manual_checklist_num` (positive int, non-bool)
+      2. 1-based slot index for `slot:<index>` items
+      3. '-' for unmapped `extra:` items
+    """
+    if isinstance(manual_num, int) and not isinstance(manual_num, bool) and manual_num > 0:
+        return str(manual_num)
+    if item_key.startswith("slot:"):
+        try:
+            slot_idx = int(item_key.split(":", 1)[1])
+            if slot_idx >= 0:
+                return str(slot_idx + 1)
+        except (ValueError, IndexError):
+            pass
+    return "-"
+
+
 def _build_cover_toc_pdf(
     client_name: str,
     qbo_id: str,
@@ -1092,12 +1111,12 @@ def _build_cover_toc_pdf(
     doc = fitz.open()
     pw, ph = 612.0, 792.0  # US Letter
     margin_x = 42.0
-    col_num_w = 26.0
-    col_form_w = 78.0
+    col_num_w = 36.0
+    col_form_w = 72.0
     col_page_w = 64.0
     x_num0 = margin_x + 4.0
     x_num1 = x_num0 + col_num_w
-    x_form0 = x_num1 + 4.0
+    x_form0 = x_num1 + 6.0
     x_form1 = x_form0 + col_form_w
     x_src0 = x_form1 + 6.0
     x_src1 = pw - margin_x - col_page_w - 4.0
@@ -1198,7 +1217,7 @@ def _build_cover_toc_pdf(
         _insert_fitted_textbox(
             target_page,
             fitz.Rect(x_num0, top_y + 3.0, x_num1, top_y + 19.0),
-            "#",
+            "Chk #",
             fontname="hebo",
             color=(0.20, 0.25, 0.33),
             sizes=(8.5, 8.0),
@@ -1232,7 +1251,8 @@ def _build_cover_toc_pdf(
 
     y = _draw_table_header(page, y)
 
-    for idx, entry in enumerate(toc_entries, start=1):
+    for entry in toc_entries:
+        chk_label = _truncate_text(str(entry.get("chk_ref") or "-"), 5)
         form_tag = _truncate_text(str(entry.get("form") or "-"), 16)
         rel_path = str(entry.get("rel_path") or "")
         bu_note = str(entry.get("note") or "").strip()
@@ -1254,7 +1274,7 @@ def _build_cover_toc_pdf(
         _insert_fitted_textbox(
             page,
             fitz.Rect(x_num0, y + 3.0, x_num1, y + 21.0),
-            str(idx),
+            chk_label,
             fontname="hebo",
             color=(0.73, 0.11, 0.11) if is_error else (0.12, 0.23, 0.37),
             sizes=(8.5, 8.0),
@@ -1270,7 +1290,7 @@ def _build_cover_toc_pdf(
         raw_sub = (f"[ERROR] {rel_path}" if is_error else f"Source: {rel_path}") + (
             f"  |  Note: {bu_note}" if bu_note else ""
         )
-        sub_line = _truncate_text(raw_sub, 92 if not bu_note else 175)
+        sub_line = _truncate_text(raw_sub, 90 if not bu_note else 172)
         _insert_fitted_textbox(
             page,
             fitz.Rect(x_src0, y + 3.0, x_src1, y + row_h - 2.0),
@@ -1433,6 +1453,21 @@ def compile_master_binder(
             "warnings": [],
         }
 
+    manual_num_by_key: Dict[str, Any] = {}
+    try:
+        ann_rows = conn.execute(
+            """
+            SELECT item_key, manual_checklist_num
+            FROM preparer_annotations
+            WHERE qbo_id = ? AND tax_year = ? AND manual_checklist_num IS NOT NULL
+            """,
+            (qbo_id, tax_year),
+        ).fetchall()
+        for ar in ann_rows:
+            manual_num_by_key[str(ar["item_key"])] = ar["manual_checklist_num"]
+    except sqlite3.OperationalError:
+        manual_num_by_key = {}
+
     saved_order, saved_note = _load_binder_recipe_state(conn, qbo_id, tax_year)
 
     if draft_ordered_items is not None:
@@ -1464,6 +1499,7 @@ def compile_master_binder(
             rel_path = r["rel_path"]
             bookmark_title = (r["bookmark_title"] or "").strip() or f"{idx}. {rel_path}"
             recipe_actor = (r["updated_by"] or archived_by or "").strip()
+            chk_ref = _resolve_checklist_ref(item_key, manual_num_by_key.get(item_key))
 
             slot_ctx = ctx_map.get(item_key) or {}
             form_tag = _extract_form_tag(slot_ctx, bookmark_title)
@@ -1495,6 +1531,7 @@ def compile_master_binder(
                 )
                 entry_meta = {
                     "title": bookmark_title,
+                    "chk_ref": chk_ref,
                     "form": form_tag,
                     "rel_path": resolved_rp,
                     "note": recipe_dict["banner"]["note"],
@@ -1510,6 +1547,7 @@ def compile_master_binder(
                 err_doc = _build_error_placeholder_pdf(bookmark_title, rel_path, str(exc))
                 entry_meta = {
                     "title": f"[ERROR] {bookmark_title}",
+                    "chk_ref": chk_ref,
                     "form": form_tag,
                     "rel_path": rel_path,
                     "note": str(exc),
@@ -1571,7 +1609,9 @@ def compile_master_binder(
 
         outline_toc: List[List[Any]] = [[1, "Cover & Table of Contents", 1]]
         for meta in toc_entries:
-            outline_toc.append([1, meta["title"], int(meta["start_page"])])
+            chk_ref = meta.get("chk_ref")
+            prefix = f"[{chk_ref}] " if chk_ref and chk_ref != "-" else ""
+            outline_toc.append([1, f"{prefix}{meta['title']}", int(meta["start_page"])])
         master.set_toc(outline_toc)
 
         pdf_bytes = master.tobytes(deflate=True)

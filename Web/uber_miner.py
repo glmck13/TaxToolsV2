@@ -80,6 +80,7 @@ EXTRACTION_VERSION = "v1"
 PROMPT_VERSION = "v1"
 MAX_WORKERS = 5
 MAX_FOLDER_SNIPPET_CHARS = 75_000
+MAX_FOLDER_DEPTH = 6
 MIN_NATIVE_PDF_CHARS = 150
 MIN_PER_PAGE_TEXT_CHARS = 40
 MAX_DI_PAYLOAD_BYTES = 45_000_000
@@ -729,7 +730,7 @@ def discover_client_files(
 ) -> List[dict]:
     """
     Discovers files in {sp_mount}/{sp_folder_name}/ (root non-recursive) and
-    {sp_mount}/{sp_folder_name}/{tax_year}/ (up to depth 6), and enriches each
+    {sp_mount}/{sp_folder_name}/{tax_year}/ (up to depth MAX_FOLDER_DEPTH), and enriches each
     file with its immutable SharePoint `listItemUniqueId` via batch Graph calls.
     Filtered files and pruned subdirectories are emitted as lightweight metadata
     stubs (`skip_reason != None`) so they surface under `Ignore_Admin` without
@@ -798,40 +799,13 @@ def discover_client_files(
                 if is_os_temp_or_hidden_name(d):
                     continue
                 prune_reason = (
-                    "exceeded max folder depth (6)"
-                    if depth >= 6
+                    f"exceeded max folder depth ({MAX_FOLDER_DEPTH})"
+                    if depth >= MAX_FOLDER_DEPTH
                     else get_subdir_prune_reason(d, tax_year)
                 )
                 if prune_reason:
-                    dir_path = root_path / d
-                    try:
-                        d_stat = dir_path.stat()
-                        d_mtime_ts = d_stat.st_mtime
-                        d_mtime = datetime.datetime.fromtimestamp(d_mtime_ts).strftime("%Y-%m-%d %H:%M")
-                    except OSError:
-                        d_mtime_ts = 0.0
-                        d_mtime = ""
-                    clean_dir = _sanitize_display_path(d)
-                    rel_dir_display = _sanitize_display_path(
-                        str(Path(str(tax_year)) / rel_to_year / d)
-                    ) + "/"
-                    sp_uid, sp_did = _lookup_sp_ids(graph_dir, d)
-                    discovered.append(
-                        {
-                            "abs_path": dir_path,
-                            "rel_path": rel_dir_display,
-                            "filename": f"{clean_dir}/",
-                            "ext": "",
-                            "size": 0,
-                            "mtime": d_mtime,
-                            "mtime_ts": d_mtime_ts,
-                            "sp_unique_id": sp_uid,
-                            "sp_drive_item_id": sp_did,
-                            "skip_reason": f"Filtered folder ({prune_reason})",
-                        }
-                    )
-                else:
-                    kept_dirs.append(d)
+                    continue
+                kept_dirs.append(d)
             dirs[:] = kept_dirs
 
             for fname in sorted(files, key=str.lower):

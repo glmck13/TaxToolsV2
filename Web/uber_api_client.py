@@ -8,7 +8,7 @@ Requires an active row in `engaged_clients` for (qbo_id, tax_year) and merges:
   2. Latest AI reconciliation JSON (`client_reconciliations`, if scanned)
   3. Immutable SharePoint `listItemUniqueId` URLs (`file_extractions` + `build_smart_sp_url`)
   4. Human workflow flags (`client_workflow`)
-  5. TA dispositions, TA notes, and BU inclusion flags (`preparer_annotations`)
+  5. TA dispositions, TA notes, BU inclusion flags, and manual checklist #s (`preparer_annotations`)
   6. Declarative Backup Detail (BU) recipes & freshness status (`bu_recipes`, `bu_binder_recipes`)
 """
 
@@ -58,13 +58,16 @@ _CURRENCY_RE = re.compile(
 )
 
 
-def _ta_to_effective_status(ta_disposition: str, ai_status: str) -> str:
+def _ta_to_effective_status(
+    ta_disposition: str,
+    ai_status: str,
+    has_files: bool = True,
+) -> str:
     if ta_disposition == "Keep":
-        return "Matched"
+        return "Matched" if has_files else ai_status
     if ta_disposition == "Skip":
         return "Ignore"
     return ai_status
-
 
 def _parse_dollar_amount(raw_val: str) -> Optional[float]:
     if not raw_val:
@@ -325,7 +328,8 @@ def build_merged_client_payload(
 
         ann_rows = db.execute(
             """
-            SELECT item_key, ta_disposition, ta_note, bu_included, updated_by, updated_at
+            SELECT item_key, ta_disposition, ta_note, bu_included,
+                   manual_checklist_num, updated_by, updated_at
             FROM preparer_annotations
             WHERE qbo_id = ? AND tax_year = ?
             """,
@@ -408,6 +412,7 @@ def build_merged_client_payload(
             "ta_disposition": row["ta_disposition"] or "Assess",
             "ta_note": row["ta_note"] or "",
             "bu_included": bool(row["bu_included"]),
+            "manual_checklist_num": row["manual_checklist_num"],
             "updated_by": row["updated_by"],
             "updated_at": row["updated_at"],
         }
@@ -418,6 +423,7 @@ def build_merged_client_payload(
         "ta_disposition": "Assess",
         "ta_note": "",
         "bu_included": False,
+        "manual_checklist_num": None,
         "updated_by": None,
         "updated_at": None,
     }
@@ -432,7 +438,12 @@ def build_merged_client_payload(
         ann_key = f"slot:{idx}"
         ann = ann_by_key.get(ann_key, dict(default_ann))
         ai_status = slot["status"]
-        effective_status = _ta_to_effective_status(ann["ta_disposition"], ai_status)
+        has_files = bool(slot.get("matched_files"))
+        effective_status = _ta_to_effective_status(
+            ann["ta_disposition"],
+            ai_status,
+            has_files=has_files,
+        )
 
         enriched_matched = []
         for mf in slot.get("matched_files") or []:
