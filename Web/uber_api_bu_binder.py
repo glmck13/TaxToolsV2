@@ -28,6 +28,7 @@ import sys
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs
 
+from uber_bu_engine import compile_master_binder
 from uber_core import (
     build_item_context_map_from_recon,
     connect_db,
@@ -37,7 +38,6 @@ from uber_core import (
     sanitize_actor,
     send_error,
 )
-from uber_bu_engine import compile_master_binder
 
 
 def _safe_header_filename(raw_name: str) -> str:
@@ -53,8 +53,10 @@ def _read_request_params() -> Dict[str, Any]:
     method = (os.environ.get("REQUEST_METHOD") or "GET").upper()
     if method == "POST":
         return read_cgi_json_body()
-    qs = parse_qs(os.environ.get("QUERY_STRING") or "", keep_blank_values=False)
-    return {k: vals[-1] for k, vals in qs.items() if vals}
+    if method == "GET":
+        qs = parse_qs(os.environ.get("QUERY_STRING") or "", keep_blank_values=False)
+        return {k: vals[-1] for k, vals in qs.items() if vals}
+    raise PermissionError(f"Expected GET or POST, got {method}")
 
 
 def _build_slot_context_map(
@@ -127,9 +129,10 @@ def main() -> None:
     actor = sanitize_actor(params.get("actor")) or "Preview"
 
     raw_ordered = params.get("ordered_items")
-    draft_ordered_items: Optional[List[Dict[str, Any]]] = (
-        raw_ordered if isinstance(raw_ordered, list) else None
-    )
+    if raw_ordered is not None and not isinstance(raw_ordered, list):
+        send_error("Invalid 'ordered_items' (must be a list).", status_code=400)
+        return
+    draft_ordered_items: Optional[List[Dict[str, Any]]] = raw_ordered
 
     raw_note = params.get("binder_note")
     draft_binder_note: Optional[str] = (

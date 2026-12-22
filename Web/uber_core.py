@@ -2,18 +2,20 @@
 """
 Shared core module for Tax Workpaper Portal (internal prefix: uber_).
 Imported by the engagement importer (uber_ingest_engagements.py),
-the background mining daemon (uber_miner.py), and Apache CGI endpoints (uber_api_*.py).
+the background mining daemon (uber_miner.py), CLI utility (uber_db.py),
+and Apache CGI endpoints (uber_api_*.py).
 
 Provides:
   - Thread/process-safe SQLite connection manager (WAL mode + busy_timeout + FK enforcement)
-  - Clean-slate DDL initializer rooted on `engaged_clients` (including `bu_recipes` & `bu_binder_recipes`)
+  - Clean-slate DDL initializer rooted on `engaged_clients` (including `bu_recipes`, `bu_binder_recipes`, `file_aliases`)
+  - Canonical A-K doc_class taxonomy & deterministic binder ordering helpers
   - Fail-fast QBO -> SharePoint folder mapping loader
   - Microsoft Graph batch resolver for immutable SharePoint listItemUniqueId URLs
-  - Deterministic Readiness Tier calculator (Ready, Prep_Startable, Blocked)
+  - Advisory AI readiness evaluator + human-owned readiness seeding/overrides
   - Standardized CGI JSON & HTTP response helpers
 """
 
-import uber_config
+import uber_config  # noqa: F401
 import csv
 import datetime
 import json
@@ -35,16 +37,48 @@ VALID_LIFECYCLE_STAGES = {
     "Filed_Archived",
 }
 
+VALID_READINESS_STATUSES = {
+    "Incomplete",
+    "Ready_For_Prep",
+    "In_Progress",
+    "Done",
+}
+
 VALID_READINESS_TIERS = {
     "Blocked",
     "Prep_Startable",
     "Ready",
 }
 
+DOC_CLASS_ORDER: Tuple[str, ...] = (
+    "A",
+    "AA",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "K",
+)
+
+VALID_DOC_CLASSES = set(DOC_CLASS_ORDER)
+DOC_CLASS_RANK: Dict[str, int] = {code: idx for idx, code in enumerate(DOC_CLASS_ORDER)}
+CORE_INCOME_DOC_CLASSES = {"AA", "B", "C", "D", "E", "F", "G", "H"}
+SUPPORTING_DOC_CLASSES = CORE_INCOME_DOC_CLASSES | {"I"}
+
 VALID_TA_DISPOSITIONS = {
-    "Assess",
-    "Keep",
-    "Skip",
+    "Review",
+    "Include",
+    "Exclude",
+}
+
+VALID_ALIAS_MODES = {
+    "auto_ai",
+    "manual",
+    "original",
 }
 
 VALID_SOURCE_TYPES = {
@@ -60,28 +94,19 @@ VALID_CHECKLIST_SOURCES = {
 
 ITEM_KEY_PATTERN = re.compile(r"^(?:slot:\d+|extra:.+)$")
 
-# Form types considered Hard Blockers if Missing/Partial/Wrong_Tax_Year/Encrypted_Unreadable
-HARD_BLOCKER_DOC_TYPES = {
-    "w2",
-    "w-2",
-    "1099-r",
-    "1099r",
-    "1099-b",
-    "1099b",
-    "1099-nec",
-    "1099nec",
-    "1099-k",
-    "1099k",
-    "1099-g",
-    "1099g",
-    "ssa-1099",
-    "ssa1099",
-    "k-1",
-    "k1",
-    "schedule k-1",
-    "schedulec",
-    "schedulee",
-}
+
+def normalize_doc_class(raw: Any, default: Optional[str] = None) -> Optional[str]:
+    if not isinstance(raw, str):
+        return default
+    code = raw.strip().upper()
+    return code if code in VALID_DOC_CLASSES else default
+
+
+def doc_class_sort_key(raw: Any) -> Tuple[int, str]:
+    code = normalize_doc_class(raw, default="") or ""
+    if code in DOC_CLASS_RANK:
+        return (DOC_CLASS_RANK[code], code)
+    return (len(DOC_CLASS_ORDER), code or "ZZ")
 
 
 def is_valid_item_key(item_key: Optional[str]) -> bool:
@@ -104,12 +129,14 @@ def normalize_extra_page(raw_page: Any) -> Optional[int]:
 
 
 def format_slot_checklist_label(slot: Dict[str, Any], fallback: str = "") -> str:
-    """Formats a slot's document type + description into a consistent BU banner label."""
-    doc_type = str(slot.get("expected_doc_type") or "").strip().upper()
+    """Formats a slot's doc_class/type + description into a consistent BU banner label."""
+    doc_class = normalize_doc_class(slot.get("doc_class")) or str(
+        slot.get("expected_doc_type") or ""
+    ).strip().upper()
     ctext = str(slot.get("checklist_text") or slot.get("text") or "").strip()
-    if doc_type and ctext:
-        return f"{doc_type}: {ctext}"
-    return ctext or doc_type or fallback
+    if doc_class and ctext:
+        return f"[{doc_class}] {ctext}"
+    return ctext or doc_class or fallback
 
 
 def _normalize_nuggets(raw_nuggets: Any) -> List[Any]:
@@ -122,11 +149,8 @@ def build_item_context_map(
 ) -> Dict[str, Dict[str, Any]]:
     """
     Canonical builder mapping `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]')
-    to `{"checklist_label": ..., "mined_nuggets": ...}` from either a parsed
-    `reconciliation_json` dict or a merged client payload.
-
-    When `include_path_fallbacks` is True, also registers non-clobbering
-    `extra:<rel_path>` fallback keys for archive/binder use.
+    to `{"checklist_label": ..., "doc_class": ..., "mined_nuggets": ...}` from either a
+    parsed `reconciliation_json` dict or a merged client payload.
     """
     ctx_map: Dict[str, Dict[str, Any]] = {}
     if not isinstance(source, dict):
@@ -146,6 +170,7 @@ def build_item_context_map(
 
         entry = {
             "checklist_label": format_slot_checklist_label(slot, fallback=f"Slot {idx + 1}"),
+            "doc_class": normalize_doc_class(slot.get("doc_class")),
             "mined_nuggets": _normalize_nuggets(slot.get("mined_nuggets")),
         }
         ctx_map[f"slot:{idx}"] = entry
@@ -163,6 +188,9 @@ def build_item_context_map(
         pg = normalize_extra_page(ex.get("page"))
         entry = {
             "checklist_label": str(ex.get("detected_summary") or fp).strip(),
+            "doc_class": normalize_doc_class(
+                ex.get("effective_doc_class") or ex.get("doc_class")
+            ),
             "mined_nuggets": _normalize_nuggets(ex.get("mined_nuggets")),
         }
         ctx_map[build_extra_item_key(fp, pg)] = entry
@@ -175,10 +203,6 @@ def build_item_context_map(
 def build_item_context_map_from_recon(
     recon: Optional[Dict[str, Any]],
 ) -> Dict[str, Dict[str, Any]]:
-    """
-    Maps `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]') to
-    `{"checklist_label": ..., "mined_nuggets": ...}` from a parsed `reconciliation_json` dict.
-    """
     return build_item_context_map(recon, include_path_fallbacks=False)
 
 
@@ -363,9 +387,7 @@ class GraphSharePointResolver:
     def list_folder_unique_ids(self, graph_folder_path: str) -> Dict[str, Tuple[str, str]]:
         """
         Lists all immediate child files in `graph_folder_path` relative to drive root
-        (e.g. 'Holland, Corey & Diane - SHARED/2026') and returns:
-            { filename_lower: (listItemUniqueId, drive_item_id) }
-        Handles pagination cleanly. Returns {} if folder does not exist or not configured.
+        and returns `{ filename_lower: (listItemUniqueId, drive_item_id) }`.
         """
         if not self.is_configured:
             return {}
@@ -409,11 +431,6 @@ class GraphSharePointResolver:
         """
         Fetches a Hyperlink custom column (default: 'ClientLog') from the SharePoint
         listItem for `graph_folder_path` relative to drive root.
-
-        Returns:
-          - Normalized http(s) URL string if present and valid
-          - '' if Graph lookup succeeded and the column is blank/unset (or invalid)
-          - None if Graph is not configured, path is empty, or the folder returned 404
         """
         if not self.is_configured:
             return None
@@ -446,22 +463,25 @@ class GraphSharePointResolver:
 
 
 # =============================================================================
-# DETERMINISTIC READINESS TIER EVALUATOR
+# ADVISORY AI READINESS EVALUATOR & HUMAN OVERRIDE MERGE
 # =============================================================================
+def ai_tier_to_seed_status(tier: Optional[str]) -> str:
+    """Maps AI readiness_tier to initial collapsed readiness_status seed."""
+    t = (tier or "").strip()
+    if t in ("Ready", "Prep_Startable"):
+        return "Ready_For_Prep"
+    return "Incomplete"
+
+
 def evaluate_readiness(
     checklist_results: List[dict],
     extra_uploads: Optional[List[dict]],
     checklist_source: str,
 ) -> Tuple[str, int]:
     """
-    Evaluates checklist_results to determine whether a TA preparer can begin work:
-      - 'Ready':          0 unresolved slots (all Matched or Ignore)
-      - 'Prep_Startable': All Hard Blockers resolved, >= 1 slot matched (or relevant
-                          supporting upload present for synthetic checklists), only
-                          Soft Deductions / synthetic baseline items open
-      - 'Blocked':        >= 1 unresolved Hard Blocker (W-2, 1099-R/B/NEC/K/G, SSA-1099, K-1,
-                          Schedule C/E, or any Partial preliminary statement), OR 0 slots matched
-    Returns (readiness_tier, blocker_count).
+    Advisory AI readiness evaluator (does NOT gate human workflow).
+    Returns `(readiness_tier, open_gap_count)` where `open_gap_count` counts
+    unresolved core/partial/anomalous items for diagnostics.
     """
     normalized_source = (checklist_source or "").strip().lower()
     if normalized_source not in VALID_CHECKLIST_SOURCES:
@@ -472,9 +492,10 @@ def evaluate_readiness(
 
     is_synthetic = normalized_source == "synthetic"
     relevant_uploads = [
-        ex for ex in (extra_uploads or [])
-        if (ex.get("effective_bucket") or ex.get("preparer_bucket"))
-        in ("Tax_Supporting", "Medical_Itemized")
+        ex
+        for ex in (extra_uploads or [])
+        if (normalize_doc_class(ex.get("effective_doc_class") or ex.get("doc_class")) or "")
+        in SUPPORTING_DOC_CLASSES
     ]
 
     if not checklist_results:
@@ -483,7 +504,7 @@ def evaluate_readiness(
         return "Blocked", 0
 
     matched_or_waived = 0
-    hard_blockers = 0
+    open_gaps = 0
     soft_open = 0
 
     for slot in checklist_results:
@@ -492,26 +513,18 @@ def evaluate_readiness(
             matched_or_waived += 1
             continue
 
-        doc_type = (slot.get("expected_doc_type") or "other").strip().lower()
-        ai_severity = (slot.get("blocker_severity") or "").strip()
-
-        if status == "Partial":
-            is_hard = True
+        doc_class = normalize_doc_class(slot.get("doc_class")) or ""
+        if status in ("Partial", "Encrypted_Unreadable", "Wrong_Tax_Year"):
+            open_gaps += 1
         elif is_synthetic:
-            is_hard = False
-        else:
-            is_hard = (
-                ai_severity == "Hard_Blocker"
-                or doc_type in HARD_BLOCKER_DOC_TYPES
-            )
-
-        if is_hard:
-            hard_blockers += 1
+            soft_open += 1
+        elif doc_class in CORE_INCOME_DOC_CLASSES:
+            open_gaps += 1
         else:
             soft_open += 1
 
-    if hard_blockers > 0:
-        return "Blocked", hard_blockers
+    if open_gaps > 0:
+        return "Blocked", open_gaps
 
     if matched_or_waived == 0:
         if is_synthetic and relevant_uploads:
@@ -529,11 +542,89 @@ def _ta_disposition_to_effective_status(
     has_files: bool = True,
 ) -> str:
     disp = (ta_disposition or "").strip()
-    if disp == "Keep":
+    if disp == "Include":
         return "Matched" if has_files else ai_status
-    if disp == "Skip":
+    if disp == "Exclude":
         return "Ignore"
     return ai_status
+
+
+def resolve_effective_item_state(
+    ai_doc_class: Any,
+    ai_status: str,
+    has_files: bool = True,
+    annotation: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str, bool]:
+    """
+    Merges AI classification/status with a `preparer_annotations` row.
+    Returns `(effective_doc_class, effective_status, has_human_doc_class_override)`.
+    """
+    ann = annotation or {}
+    disp = ann.get("ta_disposition")
+    effective_status = _ta_disposition_to_effective_status(disp, ai_status, has_files=has_files)
+
+    human_doc_class = normalize_doc_class(ann.get("doc_class"))
+    if human_doc_class:
+        return human_doc_class, effective_status, True
+
+    base_doc_class = normalize_doc_class(ai_doc_class, default="K") or "K"
+    if disp == "Exclude":
+        return "K", effective_status, False
+    return base_doc_class, effective_status, False
+
+
+def apply_annotation_overrides_to_recon(
+    recon: Dict[str, Any],
+    annotations_by_key: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Returns a non-mutating merged view of `reconciliation_json` with human
+    `preparer_annotations` (disposition + optional doc_class override) applied.
+    """
+    merged = dict(recon)
+    slots_out: List[Dict[str, Any]] = []
+    for raw_slot in recon.get("checklist_results") or []:
+        slot = dict(raw_slot)
+        try:
+            idx = int(slot["slot_index"])
+        except (TypeError, ValueError, KeyError):
+            slots_out.append(slot)
+            continue
+        ann = annotations_by_key.get(f"slot:{idx}")
+        base_status = slot.get("status") or "Missing"
+        has_files = bool(slot.get("matched_files"))
+        eff_class, eff_status, has_override = resolve_effective_item_state(
+            slot.get("doc_class"),
+            base_status,
+            has_files=has_files,
+            annotation=ann,
+        )
+        slot["effective_doc_class"] = eff_class
+        slot["effective_status"] = eff_status
+        slot["has_human_doc_class_override"] = has_override
+        slots_out.append(slot)
+
+    extras_out: List[Dict[str, Any]] = []
+    for raw_ex in recon.get("extra_or_unmatched_uploads") or []:
+        ex = dict(raw_ex)
+        fp = str(ex.get("file_path") or "").strip()
+        pg = normalize_extra_page(ex.get("page"))
+        exact_key = build_extra_item_key(fp, pg)
+        ann = annotations_by_key.get(exact_key) or annotations_by_key.get(f"extra:{fp}")
+        eff_class, eff_status, has_override = resolve_effective_item_state(
+            ex.get("doc_class"),
+            "Matched",
+            has_files=bool(fp),
+            annotation=ann,
+        )
+        ex["effective_doc_class"] = eff_class
+        ex["effective_status"] = eff_status
+        ex["has_human_doc_class_override"] = has_override
+        extras_out.append(ex)
+
+    merged["checklist_results"] = slots_out
+    merged["extra_or_unmatched_uploads"] = extras_out
+    return merged
 
 
 def recompute_effective_reconciliation_stats(
@@ -542,11 +633,9 @@ def recompute_effective_reconciliation_stats(
     tax_year: str,
 ) -> Optional[Tuple[str, int]]:
     """
-    Recomputes effective readiness and slot tallies for an already-scanned client by
-    merging stored `reconciliation_json` with any `preparer_annotations` TA disposition
-    overrides, and persists the updated summary columns back to `client_reconciliations`.
-
-    Returns `(readiness_tier, blocker_count)` if a reconciliation row exists, else `None`.
+    Recomputes advisory AI readiness and slot tallies for an already-scanned client
+    by merging stored `reconciliation_json` with `preparer_annotations`, without
+    mutating the stored `reconciliation_json` snapshot.
     """
     recon_row = conn.execute(
         "SELECT reconciliation_json FROM client_reconciliations WHERE qbo_id = ? AND tax_year = ?",
@@ -555,27 +644,27 @@ def recompute_effective_reconciliation_stats(
     if not recon_row or not recon_row["reconciliation_json"]:
         return None
 
+    ann_cols = {r["name"] for r in conn.execute("PRAGMA table_info(preparer_annotations);").fetchall()}
+    has_doc_col = "doc_class" in ann_cols
+    doc_sel = ", doc_class" if has_doc_col else ""
     ann_rows = conn.execute(
-        """
-        SELECT item_key, ta_disposition
+        f"""
+        SELECT item_key, ta_disposition{doc_sel}
         FROM preparer_annotations
-        WHERE qbo_id = ? AND tax_year = ? AND ta_disposition <> 'Assess'
+        WHERE qbo_id = ? AND tax_year = ?
         """,
         (qbo_id, tax_year),
     ).fetchall()
 
-    slot_dispositions: Dict[int, str] = {}
-    extra_dispositions: Dict[str, str] = {}
+    annotations_by_key: Dict[str, Dict[str, Any]] = {}
     for a in ann_rows:
-        key = a["item_key"] or ""
-        td = a["ta_disposition"]
-        if key.startswith("slot:"):
-            try:
-                slot_dispositions[int(key.split(":", 1)[1])] = td
-            except (ValueError, IndexError):
-                continue
-        elif key.startswith("extra:"):
-            extra_dispositions[key] = td
+        key = (a["item_key"] or "").strip()
+        if not key:
+            continue
+        annotations_by_key[key] = {
+            "ta_disposition": a["ta_disposition"],
+            "doc_class": a["doc_class"] if has_doc_col else None,
+        }
 
     try:
         recon = json.loads(recon_row["reconciliation_json"])
@@ -584,29 +673,10 @@ def recompute_effective_reconciliation_stats(
             f"Malformed reconciliation_json for qbo_id={qbo_id!r}, tax_year={tax_year!r}: {exc}"
         ) from exc
 
+    merged = apply_annotation_overrides_to_recon(recon, annotations_by_key)
+    slots = merged.get("checklist_results") or []
+    extras = merged.get("extra_or_unmatched_uploads") or []
     checklist_source = str(recon.get("checklist_source") or "").strip().lower()
-    slots = [dict(s) for s in (recon.get("checklist_results") or [])]
-
-    for s in slots:
-        idx = int(s["slot_index"])
-        base_status = s.get("status") or "Missing"
-        has_files = bool(s.get("matched_files"))
-        s["effective_status"] = _ta_disposition_to_effective_status(
-            slot_dispositions.get(idx),
-            base_status,
-            has_files=has_files,
-        )
-
-    extras = []
-    for ex in recon.get("extra_or_unmatched_uploads") or []:
-        item = dict(ex)
-        fp = item.get("file_path") or ""
-        pg = normalize_extra_page(item.get("page"))
-        key = build_extra_item_key(fp, pg)
-        disp = extra_dispositions.get(key) or extra_dispositions.get(f"extra:{fp}")
-        if disp == "Skip":
-            item["effective_bucket"] = "Ignored"
-        extras.append(item)
 
     readiness_tier, blocker_count = evaluate_readiness(
         slots,
@@ -615,14 +685,12 @@ def recompute_effective_reconciliation_stats(
     )
 
     total_slots = len(slots)
-    matched_count = sum(
-        1 for s in slots if s["effective_status"] in ("Matched", "Ignore")
-    )
-    partial_count = sum(1 for s in slots if s["effective_status"] == "Partial")
+    matched_count = sum(1 for s in slots if s.get("effective_status") in ("Matched", "Ignore"))
+    partial_count = sum(1 for s in slots if s.get("effective_status") == "Partial")
     missing_count = sum(
         1
         for s in slots
-        if s["effective_status"] in ("Missing", "Wrong_Tax_Year", "Encrypted_Unreadable")
+        if s.get("effective_status") in ("Missing", "Wrong_Tax_Year", "Encrypted_Unreadable")
     )
     extra_uploads_count = len(extras)
     completion_pct = round((matched_count / total_slots) * 100.0, 2) if total_slots > 0 else 100.0
@@ -655,6 +723,37 @@ def recompute_effective_reconciliation_stats(
     )
 
     return readiness_tier, blocker_count
+
+
+def seed_workflow_readiness_from_ai(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    ai_readiness_tier: str,
+) -> str:
+    """
+    Seeds `client_workflow.readiness_status` from AI's initial assessment ONLY when
+    no human readiness override has been recorded (`readiness_override_by IS NULL`).
+    Never overwrites human-owned readiness on re-scans.
+    """
+    ensure_workflow_row(conn, qbo_id, tax_year)
+    seeded_status = ai_tier_to_seed_status(ai_readiness_tier)
+    now = utc_now_iso()
+    conn.execute(
+        """
+        UPDATE client_workflow
+        SET readiness_status = ?,
+            updated_at = ?
+        WHERE qbo_id = ? AND tax_year = ?
+          AND (readiness_override_by IS NULL OR readiness_override_by = '')
+        """,
+        (seeded_status, now, qbo_id, tax_year),
+    )
+    row = conn.execute(
+        "SELECT readiness_status FROM client_workflow WHERE qbo_id = ? AND tax_year = ?",
+        (qbo_id, tax_year),
+    ).fetchone()
+    return row["readiness_status"] if row else seeded_status
 
 
 # =============================================================================
@@ -701,7 +800,7 @@ CREATE TABLE IF NOT EXISTS file_extractions (
 CREATE INDEX IF NOT EXISTS idx_file_sha_global
 ON file_extractions (tax_year, extraction_version, sha256);
 
--- 2. Daemon-owned: Latest AI reconciliation + mined nuggets + readiness tier
+-- 2. Daemon-owned: Latest AI reconciliation + mined nuggets + advisory readiness_tier
 CREATE TABLE IF NOT EXISTS client_reconciliations (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
@@ -726,10 +825,14 @@ CREATE TABLE IF NOT EXISTS client_reconciliations (
 CREATE INDEX IF NOT EXISTS idx_reconciliations_tier
 ON client_reconciliations (tax_year, readiness_tier);
 
--- 3. Shared bridge: Human workflow state, queue flags, and archive lock
+-- 3. Shared bridge: Human-owned readiness status, queue flags, and archive lock
 CREATE TABLE IF NOT EXISTS client_workflow (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
+    readiness_status TEXT NOT NULL DEFAULT 'Incomplete'
+        CHECK (readiness_status IN ('Incomplete', 'Ready_For_Prep', 'In_Progress', 'Done')),
+    readiness_override_by TEXT,
+    readiness_override_at TEXT,
     lifecycle_stage TEXT NOT NULL DEFAULT 'Intake'
         CHECK (lifecycle_stage IN ('Intake', 'Ready_For_Prep', 'In_Prep', 'Review', 'Filed_Archived')),
     assigned_preparer TEXT,
@@ -752,16 +855,17 @@ CREATE TABLE IF NOT EXISTS client_workflow (
 );
 
 CREATE INDEX IF NOT EXISTS idx_workflow_queue
-ON client_workflow (tax_year, refresh_pending, pa_event_pending, lifecycle_stage);
+ON client_workflow (tax_year, refresh_pending, pa_event_pending, readiness_status);
 
--- 4. CGI-owned: TA disposition, TA note, BU inclusion, and optional manual checklist #
---    item_key format: 'slot:<slot_index>' or 'extra:<file_path>[#p<page>]'
+-- 4. CGI-owned: TA disposition, optional doc_class override, TA note, BU inclusion, manual #
 CREATE TABLE IF NOT EXISTS preparer_annotations (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
     item_key TEXT NOT NULL,
-    ta_disposition TEXT NOT NULL DEFAULT 'Assess'
-        CHECK (ta_disposition IN ('Assess', 'Keep', 'Skip')),
+    ta_disposition TEXT NOT NULL DEFAULT 'Review'
+        CHECK (ta_disposition IN ('Review', 'Include', 'Exclude')),
+    doc_class TEXT NULL
+        CHECK (doc_class IS NULL OR doc_class IN ('A','AA','B','C','D','E','F','G','H','I','K')),
     ta_note TEXT NOT NULL DEFAULT '',
     bu_included INTEGER NOT NULL DEFAULT 0 CHECK (bu_included IN (0, 1)),
     manual_checklist_num INTEGER NULL CHECK (manual_checklist_num IS NULL OR manual_checklist_num > 0),
@@ -772,13 +876,13 @@ CREATE TABLE IF NOT EXISTS preparer_annotations (
 );
 
 -- 5. CGI-owned: Declarative Backup Detail (BU) PDF slicing & annotation recipes
---    Keyed by (qbo_id, tax_year, item_key, rel_path) so multi-file checklist slots
---    and multi-slot consolidated 1099 PDFs each maintain independent extraction recipes.
 CREATE TABLE IF NOT EXISTS bu_recipes (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
     item_key TEXT NOT NULL,
     rel_path TEXT NOT NULL,
+    doc_class TEXT NULL
+        CHECK (doc_class IS NULL OR doc_class IN ('A','AA','B','C','D','E','F','G','H','I','K')),
     suggested_filename TEXT,
     source_sha256 TEXT NOT NULL DEFAULT '',
     source_sp_unique_id TEXT,
@@ -794,7 +898,10 @@ CREATE TABLE IF NOT EXISTS bu_recipes (
 CREATE INDEX IF NOT EXISTS idx_bu_recipes_client
 ON bu_recipes (qbo_id, tax_year, is_included);
 
--- 5b. CGI-owned: Master BU Binder recipe (TOC ordering + overall preparer note)
+CREATE INDEX IF NOT EXISTS idx_bu_recipes_doc_class
+ON bu_recipes (qbo_id, tax_year, doc_class, is_included);
+
+-- 5b. CGI-owned: Master BU Binder recipe (optional pin overrides + overall preparer note)
 CREATE TABLE IF NOT EXISTS bu_binder_recipes (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
@@ -811,7 +918,9 @@ CREATE TABLE IF NOT EXISTS file_aliases (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
     sp_unique_id TEXT NOT NULL,
-    display_name TEXT NOT NULL,
+    alias_mode TEXT NOT NULL DEFAULT 'auto_ai'
+        CHECK (alias_mode IN ('auto_ai', 'manual', 'original')),
+    display_name TEXT,
     updated_by TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (qbo_id, tax_year, sp_unique_id),
@@ -846,8 +955,7 @@ def upsert_engaged_client(
 ) -> bool:
     """
     Inserts or updates a signed engagement record in `engaged_clients` and guarantees
-    a corresponding `client_workflow` row exists.
-    Returns True if newly inserted, False if an existing (qbo_id, tax_year) row was updated.
+    a corresponding `client_workflow` row exists (defaulting to 'Incomplete').
     """
     if not qbo_id or not tax_year or not client_name or not sp_folder:
         raise ValueError(
@@ -855,7 +963,9 @@ def upsert_engaged_client(
             f"qbo_id={qbo_id!r}, tax_year={tax_year!r}, client_name={client_name!r}, sp_folder={sp_folder!r}"
         )
     if source_type not in VALID_SOURCE_TYPES:
-        raise ValueError(f"Invalid source_type '{source_type}'. Expected one of {sorted(VALID_SOURCE_TYPES)}.")
+        raise ValueError(
+            f"Invalid source_type '{source_type}'. Expected one of {sorted(VALID_SOURCE_TYPES)}."
+        )
 
     existing = conn.execute(
         "SELECT 1 FROM engaged_clients WHERE qbo_id = ? AND tax_year = ?",
@@ -915,12 +1025,13 @@ def get_engaged_client(
 
 
 def ensure_workflow_row(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
-    """Idempotently creates a default client_workflow row for an engaged client."""
+    """Idempotently creates a default client_workflow row starting at Incomplete."""
     now = utc_now_iso()
     conn.execute(
         """
-        INSERT OR IGNORE INTO client_workflow (qbo_id, tax_year, lifecycle_stage, updated_at)
-        VALUES (?, ?, 'Intake', ?)
+        INSERT OR IGNORE INTO client_workflow
+            (qbo_id, tax_year, readiness_status, lifecycle_stage, updated_at)
+        VALUES (?, ?, 'Incomplete', 'Intake', ?)
         """,
         (qbo_id, tax_year, now),
     )
@@ -932,11 +1043,7 @@ def update_client_log_url(
     tax_year: str,
     client_log_url: Optional[str],
 ) -> None:
-    """
-    Persists `client_workflow.client_log_url` after a successful Graph lookup.
-    Pass `None` to leave the existing DB value untouched, ''/whitespace to clear it
-    to SQL NULL, or a valid http(s) URL string to store it.
-    """
+    """Persists `client_workflow.client_log_url` after a successful Graph lookup."""
     if client_log_url is None:
         return
     stripped = client_log_url.strip()
@@ -967,74 +1074,71 @@ def normalize_sp_unique_id(sp_unique_id: Optional[str]) -> str:
 
 def get_file_aliases_map(
     conn: sqlite3.Connection, qbo_id: str, tax_year: str
-) -> Dict[str, str]:
-    """Returns {normalized_sp_unique_id: display_name} for a client/tax year."""
+) -> Dict[str, Dict[str, Optional[str]]]:
+    """Returns {normalized_sp_unique_id: {'alias_mode': mode, 'display_name': name_or_none}}."""
     rows = conn.execute(
         """
-        SELECT sp_unique_id, display_name
+        SELECT sp_unique_id, alias_mode, display_name
         FROM file_aliases
         WHERE qbo_id = ? AND tax_year = ?
         """,
         (qbo_id, tax_year),
     ).fetchall()
-    return {
-        normalize_sp_unique_id(r["sp_unique_id"]): r["display_name"]
-        for r in rows
-        if r["sp_unique_id"] and r["display_name"]
-    }
+    result: Dict[str, Dict[str, Optional[str]]] = {}
+    for r in rows:
+        uid = normalize_sp_unique_id(r["sp_unique_id"])
+        if not uid:
+            continue
+        raw_mode = (r["alias_mode"] or "auto_ai").strip()
+        mode = raw_mode if raw_mode in VALID_ALIAS_MODES else "auto_ai"
+        name = (r["display_name"] or "").strip() or None if mode == "manual" else None
+        result[uid] = {"alias_mode": mode, "display_name": name}
+    return result
 
 
-def upsert_file_alias(
+def set_file_alias(
     conn: sqlite3.Connection,
     qbo_id: str,
     tax_year: str,
     sp_unique_id: str,
-    display_name: str,
+    alias_mode: str,
     updated_by: str,
-) -> str:
-    """Inserts or updates a virtual display alias for a SharePoint file."""
+    display_name: Optional[str] = None,
+) -> Dict[str, Optional[str]]:
+    """Persists explicit alias_mode ('auto_ai' | 'manual' | 'original') for a SharePoint file."""
     clean_uid = normalize_sp_unique_id(sp_unique_id)
-    clean_name = (display_name or "").strip()
     if not clean_uid:
         raise ValueError("sp_unique_id is required for file alias.")
-    if not clean_name:
-        raise ValueError("display_name cannot be empty.")
-    if "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
-        raise ValueError("display_name must be a valid filename without path separators.")
+
+    mode = (alias_mode or "auto_ai").strip()
+    if mode not in VALID_ALIAS_MODES:
+        raise ValueError(
+            f"Invalid alias_mode '{mode}'. Expected one of {sorted(VALID_ALIAS_MODES)}."
+        )
+
+    clean_name: Optional[str] = None
+    if mode == "manual":
+        clean_name = (display_name or "").strip()
+        if not clean_name:
+            raise ValueError("display_name is required when alias_mode is 'manual'.")
+        if "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
+            raise ValueError("display_name must be a valid filename without path separators.")
 
     now = utc_now_iso()
     conn.execute(
         """
-        INSERT INTO file_aliases (qbo_id, tax_year, sp_unique_id, display_name, updated_by, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO file_aliases
+            (qbo_id, tax_year, sp_unique_id, alias_mode, display_name, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(qbo_id, tax_year, sp_unique_id) DO UPDATE SET
+            alias_mode = excluded.alias_mode,
             display_name = excluded.display_name,
             updated_by = excluded.updated_by,
             updated_at = excluded.updated_at
         """,
-        (qbo_id, tax_year, clean_uid, clean_name, updated_by, now),
+        (qbo_id, tax_year, clean_uid, mode, clean_name, updated_by, now),
     )
-    return clean_name
-
-
-def delete_file_alias(
-    conn: sqlite3.Connection,
-    qbo_id: str,
-    tax_year: str,
-    sp_unique_id: str,
-) -> bool:
-    """Deletes a virtual display alias for a SharePoint file. Returns True if a row was removed."""
-    clean_uid = normalize_sp_unique_id(sp_unique_id)
-    if not clean_uid:
-        return False
-    cur = conn.execute(
-        """
-        DELETE FROM file_aliases
-        WHERE qbo_id = ? AND tax_year = ? AND sp_unique_id = ?
-        """,
-        (qbo_id, tax_year, clean_uid),
-    )
-    return cur.rowcount > 0
+    return {"alias_mode": mode, "display_name": clean_name}
 
 
 # =============================================================================

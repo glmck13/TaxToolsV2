@@ -100,7 +100,8 @@ def main() -> None:
         if err:
             send_error(err, status_code=400)
             return
-        binder_note = str(payload.get("binder_note") or "").strip()[:2000]
+        raw_note = payload.get("binder_note")
+        binder_note = ("" if raw_note is None else str(raw_note)).strip()[:2000]
 
     conn = connect_db()
     try:

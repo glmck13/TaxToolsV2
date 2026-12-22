@@ -39,6 +39,7 @@ def main() -> None:
                 e.client_name,
                 e.sp_folder,
                 w.lifecycle_stage,
+                w.readiness_status,
                 w.assigned_preparer,
                 w.refresh_pending,
                 w.pa_event_pending,
@@ -85,6 +86,7 @@ def main() -> None:
     for row in rows:
         qid = str(row["qbo_id"])
         stage = row["lifecycle_stage"]
+        readiness_status = row["readiness_status"]
         is_scanned = row["last_scanned_at"] is not None
         tier = row["readiness_tier"] if is_scanned else "Not_Scanned"
         blocker_cnt = int(row["blocker_count"] or 0)
@@ -125,15 +127,16 @@ def main() -> None:
                 "sp_folder": row["sp_folder"],
                 "checklist_source": checklist_source,
                 "readiness_tier": tier,
-                "lifecycle_stage": stage,
-                "assigned_preparer": row["assigned_preparer"],
+                "readiness_status": readiness_status,
+                "blocker_count": blocker_cnt,
                 "matched_count": matched_cnt,
                 "partial_count": partial_cnt,
                 "missing_count": missing_cnt,
                 "total_slots": total_slots,
                 "extra_uploads_count": extra_uploads_cnt,
                 "completion_pct": completion_pct,
-                "blocker_count": blocker_cnt,
+                "lifecycle_stage": stage,
+                "assigned_preparer": row["assigned_preparer"],
                 "refresh_pending": ref_pend,
                 "pa_event_pending": pa_pend,
                 "last_scanned_at": row["last_scanned_at"],

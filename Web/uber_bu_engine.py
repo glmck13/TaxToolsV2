@@ -15,10 +15,9 @@ Pipeline:
        - select_pages + include_page_1
        - rotate (0, 90, 180, 270 — materialized cleanly onto upright geometry)
        - highlights (native yellow PDF text highlights for mined & extra terms)
-       - sticky_notes (both native PDF popup Note icon + printable corner callout badge)
-       - banner (non-overlapping top header strip created by expanding page height upward)
+       - banner (non-overlapping top header strip with bold-red note)
   4. Roll up multiple recipes into a master binder with a clickable Cover Sheet / TOC
-     and full PDF outline bookmarks.
+     (keyed and ordered by metadata A-K Taxonomy) and full PDF outline bookmarks.
 """
 
 import html
@@ -89,7 +88,37 @@ IMAGE_EXTENSIONS = {
 }
 
 VALID_ROTATIONS = {0, 90, 180, 270}
-VALID_CORNERS = {"top-right", "bottom-right", "top-left", "bottom-left"}
+NOTE_RED_COLOR: Tuple[float, float, float] = (0.73, 0.11, 0.11)
+
+TAXONOMY_ORDER: Dict[str, int] = {
+    "A": 0,
+    "AA": 1,
+    "B": 2,
+    "C": 3,
+    "D": 4,
+    "E": 5,
+    "F": 6,
+    "G": 7,
+    "H": 8,
+    "I": 9,
+    "K": 10,
+}
+VALID_TAXONOMY_CODES = set(TAXONOMY_ORDER.keys())
+
+# Matches DOC_CLASS_LABELS in uber_2.js
+TAXONOMY_LABELS: Dict[str, str] = {
+    "A": "Tax Organizer / Questionnaire",
+    "AA": "W-2",
+    "B": "1099-INT",
+    "C": "1099-DIV",
+    "D": "1099-R, Pension & IRA",
+    "E": "SSA / Alimony / Misc Income",
+    "F": "Schedule C & 1099-NEC",
+    "G": "Schedule D & 1099-B",
+    "H": "Schedule E & K-1",
+    "I": "Schedule A / Itemized",
+    "K": "Other / Exclude",
+}
 
 
 class RecipeExecutionError(Exception):
@@ -117,10 +146,7 @@ def normalize_recipe_dict(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
           "highlight_mined": True,
           "mined_terms": [...],
           "extra_terms": [...]
-        },
-        "sticky_notes": [
-          {"page": 3, "corner": "top-right", "text": "..."}
-        ]
+        }
       }
     """
     data = raw if isinstance(raw, dict) else {}
@@ -160,30 +186,6 @@ def normalize_recipe_dict(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "extra_terms": extra_terms[:50],
     }
 
-    sticky_notes: List[Dict[str, Any]] = []
-    for item in data.get("sticky_notes") or []:
-        if not isinstance(item, dict):
-            continue
-        text = str(item.get("text") or "").strip()
-        if not text:
-            continue
-        try:
-            pg = int(item.get("page") or 1)
-        except (TypeError, ValueError):
-            pg = 1
-        if pg < 1:
-            pg = 1
-        corner = str(item.get("corner") or "top-right").strip().lower()
-        if corner not in VALID_CORNERS:
-            corner = "top-right"
-        sticky_notes.append(
-            {
-                "page": pg,
-                "corner": corner,
-                "text": text[:1000],
-            }
-        )
-
     return {
         "version": 1,
         "pages": pages_str,
@@ -191,7 +193,6 @@ def normalize_recipe_dict(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "rotate": rotate,
         "banner": banner,
         "highlights": highlights,
-        "sticky_notes": sticky_notes[:50],
     }
 
 
@@ -632,7 +633,7 @@ def normalize_to_pdf(abs_path: Path, cache_key: Optional[str] = None) -> fitz.Do
 
 
 # =============================================================================
-# RECIPE STEP EXECUTORS (SLICE, ROTATE, HIGHLIGHTS, STICKY NOTES, HEADER BANNER)
+# RECIPE STEP EXECUTORS (SLICE, ROTATE, HIGHLIGHTS, HEADER BANNER)
 # =============================================================================
 def _build_search_variants(term: str) -> List[str]:
     """
@@ -661,7 +662,7 @@ def _materialize_sliced_and_rotated_pages(
     """
     Copies `selected_pages` from `norm_doc` and, if `rotate_deg` is 90/180/270,
     physically bakes the rotation onto upright `rotation == 0` pages so downstream
-    text search, sticky-note corners, and header banners never suffer coordinate drift.
+    text search and header banners never suffer coordinate drift.
     """
     out_doc = fitz.open()
     for src_pg in selected_pages:
@@ -747,114 +748,6 @@ def _estimate_wrapped_line_count(
     return max(1, total_lines)
 
 
-def _apply_sticky_notes(
-    doc: fitz.Document,
-    selected_source_pages: List[int],
-    sticky_notes: List[Dict[str, Any]],
-    actor: str = "",
-) -> None:
-    """
-    Applies per-page sticky notes (keyed by original 1-based source page number).
-    Renders BOTH:
-      1. A native PDF popup Note annotation (`page.add_text_annot`), AND
-      2. A compact, printable corner callout badge so the note is always visible
-         even when printed or viewed in viewers that hide popup icons.
-    """
-    if not sticky_notes:
-        return
-
-    src_to_out_indices: Dict[int, List[int]] = {}
-    for out_idx, src_pg in enumerate(selected_source_pages):
-        src_to_out_indices.setdefault(src_pg, []).append(out_idx)
-
-    corner_offsets: Dict[Tuple[int, str], float] = {}
-
-    for sn in sticky_notes:
-        src_pg = int(sn.get("page") or 1)
-        out_indices = src_to_out_indices.get(src_pg)
-        if not out_indices:
-            continue
-
-        corner = str(sn.get("corner") or "top-right").lower()
-        note_text = str(sn.get("text") or "").strip()
-        if not note_text:
-            continue
-
-        prefix = f"[{actor}] " if actor else ""
-        badge_text = f"NOTE (p.{src_pg}): {prefix}{note_text}"
-
-        for out_idx in out_indices:
-            page = doc[out_idx]
-            pw, ph = page.rect.width, page.rect.height
-            margin = 14.0
-            box_w = min(230.0, pw * 0.42)
-            inner_w = max(60.0, box_w - 10.0)
-            est_lines = _estimate_wrapped_line_count(
-                [badge_text], max_width=inner_w, fontname="helv", fontsize=8.0
-            )
-            box_h = min(220.0, max(28.0, est_lines * 10.5 + 10.0))
-
-            stack_shift = corner_offsets.get((out_idx, corner), 0.0)
-            corner_offsets[(out_idx, corner)] = stack_shift + box_h + 6.0
-
-            if corner == "top-right":
-                x1 = pw - margin
-                x0 = x1 - box_w
-                y0 = margin + stack_shift
-                y1 = y0 + box_h
-                icon_pt = fitz.Point(max(margin, x0 - 22.0), y0 + 2.0)
-            elif corner == "top-left":
-                x0 = margin
-                x1 = x0 + box_w
-                y0 = margin + stack_shift
-                y1 = y0 + box_h
-                icon_pt = fitz.Point(min(pw - margin - 20.0, x1 + 4.0), y0 + 2.0)
-            elif corner == "bottom-left":
-                x0 = margin
-                x1 = x0 + box_w
-                y1 = ph - margin - stack_shift
-                y0 = y1 - box_h
-                icon_pt = fitz.Point(min(pw - margin - 20.0, x1 + 4.0), max(margin, y0 + 2.0))
-            else:  # bottom-right
-                x1 = pw - margin
-                x0 = x1 - box_w
-                y1 = ph - margin - stack_shift
-                y0 = y1 - box_h
-                icon_pt = fitz.Point(max(margin, x0 - 22.0), max(margin, y0 + 2.0))
-
-            box_rect = fitz.Rect(x0, y0, x1, y1)
-
-            try:
-                t_annot = page.add_text_annot(icon_pt, badge_text, icon="Note")
-                t_annot.set_info(title=actor or "Tax Preparer", content=badge_text)
-                t_annot.set_colors(stroke=(0.96, 0.76, 0.05))
-                t_annot.update()
-            except Exception:
-                pass
-
-            shape = page.new_shape()
-            shape.draw_rect(box_rect)
-            shape.finish(
-                color=(0.85, 0.47, 0.02),
-                fill=(1.0, 0.98, 0.82),
-                width=0.9,
-            )
-            shape.commit()
-
-            inner_rect = fitz.Rect(x0 + 5.0, y0 + 4.0, x1 - 5.0, y1 - 4.0)
-            for fs in (8.0, 7.2, 6.4, 5.6):
-                rc = page.insert_textbox(
-                    inner_rect,
-                    badge_text,
-                    fontsize=fs,
-                    fontname="helv",
-                    color=(0.27, 0.16, 0.02),
-                    align=fitz.TEXT_ALIGN_LEFT,
-                )
-                if rc >= 0:
-                    break
-
-
 def _stamp_non_overlapping_banner(
     doc: fitz.Document,
     banner_cfg: Dict[str, Any],
@@ -868,7 +761,7 @@ def _stamp_non_overlapping_banner(
     if not banner_cfg.get("enabled", True) or len(doc) == 0:
         return
 
-    lines: List[str] = []
+    meta_lines: List[str] = []
     client_label = str(context.get("client_name") or "").strip()
     tax_year = str(context.get("tax_year") or "").strip()
     actor = str(context.get("actor") or "").strip()
@@ -877,12 +770,12 @@ def _stamp_non_overlapping_banner(
         header_meta += f"  |  {client_label}"
     if actor:
         header_meta += f"  |  Prep: {actor}"
-    lines.append(header_meta)
+    meta_lines.append(header_meta)
 
     if banner_cfg.get("show_checklist_item", True):
         item_label = str(context.get("checklist_label") or "").strip()
         if item_label:
-            lines.append(f"Item: {item_label}")
+            meta_lines.append(f"Item: {item_label}")
 
     if banner_cfg.get("show_nuggets", True):
         nuggets = context.get("mined_nuggets") or []
@@ -893,23 +786,30 @@ def _stamp_non_overlapping_banner(
                 if isinstance(n, dict) and n.get("label")
             )
             if nugget_str:
-                lines.append(f"Extracted: {nugget_str}")
+                meta_lines.append(f"Extracted: {nugget_str}")
 
     bu_note = str(banner_cfg.get("note") or "").strip()
-    if bu_note:
-        lines.append(f"BU Note: {bu_note}")
+    note_line = f"Workpaper & Documentation Note: {bu_note}" if bu_note else ""
 
     orig_page = doc[0]
     pw, ph = orig_page.rect.width, orig_page.rect.height
 
     text_x0, text_x1 = 21.0, pw - 16.0
     usable_w = max(180.0, text_x1 - text_x0)
-    wrapped_line_count = _estimate_wrapped_line_count(
-        lines, max_width=usable_w, fontname="helv", fontsize=8.5
+    meta_line_count = _estimate_wrapped_line_count(
+        meta_lines, max_width=usable_w, fontname="helv", fontsize=8.5
+    )
+    note_line_count = (
+        _estimate_wrapped_line_count(
+            [note_line], max_width=usable_w, fontname="hebo", fontsize=8.5
+        )
+        if note_line
+        else 0
     )
 
-    banner_h = min(280.0, max(46.0, wrapped_line_count * 12.0 + 22.0))
-    banner_text = "\n".join(lines)
+    total_lines = meta_line_count + note_line_count
+    banner_h = min(280.0, max(46.0, total_lines * 12.2 + 24.0))
+    meta_h = min(banner_h - 14.0, meta_line_count * 12.0 + 4.0) if note_line else (banner_h - 16.0)
 
     tmp_doc = fitz.open()
     try:
@@ -931,11 +831,12 @@ def _stamp_non_overlapping_banner(
         accent.finish(color=(0.15, 0.39, 0.92), fill=(0.15, 0.39, 0.92), width=0)
         accent.commit()
 
-        text_rect = fitz.Rect(text_x0, 12.0, text_x1, banner_h - 6.0)
+        meta_rect = fitz.Rect(text_x0, 12.0, text_x1, 12.0 + meta_h)
+        meta_text = "\n".join(meta_lines)
         for fs in (8.5, 7.8, 7.0, 6.2):
             rc = new_page.insert_textbox(
-                text_rect,
-                banner_text,
+                meta_rect,
+                meta_text,
                 fontsize=fs,
                 fontname="helv",
                 color=(0.06, 0.09, 0.16),
@@ -943,6 +844,21 @@ def _stamp_non_overlapping_banner(
             )
             if rc >= 0:
                 break
+
+        if note_line:
+            note_y0 = 12.0 + meta_h + 2.0
+            note_rect = fitz.Rect(text_x0, note_y0, text_x1, banner_h - 6.0)
+            for fs in (8.5, 7.8, 7.0, 6.2):
+                rc = new_page.insert_textbox(
+                    note_rect,
+                    note_line,
+                    fontsize=fs,
+                    fontname="hebo",
+                    color=NOTE_RED_COLOR,
+                    align=fitz.TEXT_ALIGN_LEFT,
+                )
+                if rc >= 0:
+                    break
 
         target_rect = fitz.Rect(0.0, banner_h, pw, ph + banner_h)
         _safe_show_pdf_page(new_page, target_rect, doc, 0)
@@ -960,8 +876,8 @@ def apply_recipe(
 ) -> fitz.Document:
     """
     Executes a normalized recipe against an upright `norm_doc` and returns a new
-    in-memory `fitz.Document` containing the sliced, rotated, highlighted, annotated,
-    and banner-stamped artifact.
+    in-memory `fitz.Document` containing the sliced, rotated, highlighted, and
+    banner-stamped artifact.
     """
     cfg = normalize_recipe_dict(recipe)
     ctx = context or {}
@@ -979,12 +895,6 @@ def apply_recipe(
     )
 
     _apply_highlights(out_doc, cfg["highlights"])
-    _apply_sticky_notes(
-        out_doc,
-        selected_source_pages=selected_pages,
-        sticky_notes=cfg["sticky_notes"],
-        actor=str(ctx.get("actor") or ""),
-    )
     _stamp_non_overlapping_banner(out_doc, cfg["banner"], ctx)
 
     return out_doc
@@ -1061,37 +971,50 @@ def _insert_fitted_textbox(
     page.insert_textbox(rect, clean, fontsize=sizes[-1], fontname=fontname, color=color, align=align)
 
 
-def _extract_form_tag(slot_ctx: Dict[str, Any], bookmark_title: str) -> str:
-    for key in ("form", "form_tag", "checklist_form", "doc_type"):
-        val = str(slot_ctx.get(key) or "").strip()
-        if val:
-            return val
-    cleaned_title = re.sub(r"^\d+\.\s*", "", (bookmark_title or "").strip())
-    match = re.match(r"^([A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)\b", cleaned_title)
-    if match:
-        token = match.group(1)
-        if re.search(r"\d", token):
-            return token.upper()
+def _strict_taxonomy_code(raw: Any) -> Optional[str]:
+    clean = str(raw or "").strip().upper()
+    return clean if clean in VALID_TAXONOMY_CODES else None
+
+
+def _format_taxonomy_label(code: str) -> str:
+    clean = str(code or "").strip().upper()
+    if clean not in VALID_TAXONOMY_CODES:
+        return "-"
+    desc = TAXONOMY_LABELS.get(clean, "")
+    return f"{clean}: {desc}" if desc else clean
+
+
+def _resolve_taxonomy_metadata(
+    recipe_doc_class: Any,
+    ann_doc_class: Any,
+    slot_ctx: Dict[str, Any],
+) -> str:
+    """
+    Strict metadata-only taxonomy resolution:
+      1. preparer_annotations.doc_class override
+      2. bu_recipes.doc_class
+      3. slot_context_by_key effective_doc_class / doc_class
+      4. '-' when unset
+    """
+    for candidate in (
+        ann_doc_class,
+        recipe_doc_class,
+        slot_ctx.get("effective_doc_class"),
+        slot_ctx.get("doc_class"),
+    ):
+        code = _strict_taxonomy_code(candidate)
+        if code:
+            return code
     return "-"
 
 
-def _resolve_checklist_ref(item_key: str, manual_num: Any) -> str:
-    """
-    Resolves the TOC `Chk #` reference for an included recipe:
-      1. Authoritative `preparer_annotations.manual_checklist_num` (positive int, non-bool)
-      2. 1-based slot index for `slot:<index>` items
-      3. '-' for unmapped `extra:` items
-    """
-    if isinstance(manual_num, int) and not isinstance(manual_num, bool) and manual_num > 0:
-        return str(manual_num)
-    if item_key.startswith("slot:"):
-        try:
-            slot_idx = int(item_key.split(":", 1)[1])
-            if slot_idx >= 0:
-                return str(slot_idx + 1)
-        except (ValueError, IndexError):
-            pass
-    return "-"
+def _taxonomy_sort_key(item: Dict[str, Any]) -> Tuple[int, str, str]:
+    tax = str(item.get("taxonomy") or "-").upper()
+    return (
+        TAXONOMY_ORDER.get(tax, 99),
+        str(item.get("rel_path") or "").lower(),
+        str(item.get("item_key") or ""),
+    )
 
 
 def _build_cover_toc_pdf(
@@ -1106,19 +1029,16 @@ def _build_cover_toc_pdf(
 ) -> fitz.Document:
     """
     Generates a clean 1+ page Cover Sheet & Table of Contents PDF with clickable
-    section entries and exact page numbers.
+    section entries, Taxonomy metadata column, and exact page numbers.
     """
     doc = fitz.open()
     pw, ph = 612.0, 792.0  # US Letter
     margin_x = 42.0
-    col_num_w = 36.0
-    col_form_w = 72.0
+    col_tax_w = 132.0
     col_page_w = 64.0
-    x_num0 = margin_x + 4.0
-    x_num1 = x_num0 + col_num_w
-    x_form0 = x_num1 + 6.0
-    x_form1 = x_form0 + col_form_w
-    x_src0 = x_form1 + 6.0
+    x_tax0 = margin_x + 4.0
+    x_tax1 = x_tax0 + col_tax_w
+    x_src0 = x_tax1 + 8.0
     x_src1 = pw - margin_x - col_page_w - 4.0
     x_pg0 = pw - margin_x - col_page_w
     x_pg1 = pw - margin_x - 4.0
@@ -1161,32 +1081,37 @@ def _build_cover_toc_pdf(
 
     clean_note = _sanitize_pdf_ascii((binder_note or "").strip(), preserve_newlines=True)
     if clean_note:
+        note_text = f"Reviewer Notes: {clean_note}"
         note_lines = _estimate_wrapped_line_count(
-            clean_note.splitlines() or [clean_note],
+            note_text.splitlines() or [note_text],
             max_width=(pw - 2 * margin_x - 16.0),
-            fontname="helv",
+            fontname="hebo",
             fontsize=8.5,
         )
-        note_h = min(220.0, max(34.0, note_lines * 11.5 + 18.0))
+        note_h = min(220.0, max(34.0, note_lines * 12.0 + 18.0))
         note_box = fitz.Rect(margin_x, y, pw - margin_x, y + note_h)
         ns = page.new_shape()
         ns.draw_rect(note_box)
-        ns.finish(color=(0.15, 0.39, 0.92), fill=(0.94, 0.96, 1.0), width=0.8)
+        ns.finish(color=NOTE_RED_COLOR, fill=(0.99, 0.95, 0.95), width=0.8)
         ns.commit()
-        page.insert_textbox(
-            fitz.Rect(margin_x + 8.0, y + 6.0, pw - margin_x - 8.0, y + note_h - 6.0),
-            f"Binder / TOC Note: {clean_note}",
-            fontsize=8.5,
-            fontname="helv",
-            color=(0.06, 0.09, 0.16),
-        )
+        note_inner = fitz.Rect(margin_x + 8.0, y + 6.0, pw - margin_x - 8.0, y + note_h - 6.0)
+        for fs in (8.5, 7.5, 6.8):
+            rc = page.insert_textbox(
+                note_inner,
+                note_text,
+                fontsize=fs,
+                fontname="hebo",
+                color=NOTE_RED_COLOR,
+            )
+            if rc >= 0:
+                break
         y += note_h + 12.0
 
     if warnings:
         warn_box = fitz.Rect(margin_x, y, pw - margin_x, y + 36.0)
         ws = page.new_shape()
         ws.draw_rect(warn_box)
-        ws.finish(color=(0.73, 0.11, 0.11), fill=(0.99, 0.95, 0.95), width=0.8)
+        ws.finish(color=NOTE_RED_COLOR, fill=(0.99, 0.95, 0.95), width=0.8)
         ws.commit()
         _insert_fitted_textbox(
             page,
@@ -1216,16 +1141,8 @@ def _build_cover_toc_pdf(
         hs.commit()
         _insert_fitted_textbox(
             target_page,
-            fitz.Rect(x_num0, top_y + 3.0, x_num1, top_y + 19.0),
-            "Chk #",
-            fontname="hebo",
-            color=(0.20, 0.25, 0.33),
-            sizes=(8.5, 8.0),
-        )
-        _insert_fitted_textbox(
-            target_page,
-            fitz.Rect(x_form0, top_y + 3.0, x_form1, top_y + 19.0),
-            "Form",
+            fitz.Rect(x_tax0, top_y + 3.0, x_tax1, top_y + 19.0),
+            "Taxonomy",
             fontname="hebo",
             color=(0.20, 0.25, 0.33),
             sizes=(8.5, 8.0),
@@ -1252,8 +1169,8 @@ def _build_cover_toc_pdf(
     y = _draw_table_header(page, y)
 
     for entry in toc_entries:
-        chk_label = _truncate_text(str(entry.get("chk_ref") or "-"), 5)
-        form_tag = _truncate_text(str(entry.get("form") or "-"), 16)
+        raw_tax = str(entry.get("taxonomy") or "-")
+        tax_label = _truncate_text(_format_taxonomy_label(raw_tax), 28)
         rel_path = str(entry.get("rel_path") or "")
         bu_note = str(entry.get("note") or "").strip()
         pg_num = int(entry.get("start_page") or 1)
@@ -1273,31 +1190,23 @@ def _build_cover_toc_pdf(
 
         _insert_fitted_textbox(
             page,
-            fitz.Rect(x_num0, y + 3.0, x_num1, y + 21.0),
-            chk_label,
+            fitz.Rect(x_tax0, y + 3.0, x_tax1, y + row_h - 2.0),
+            tax_label,
             fontname="hebo",
-            color=(0.73, 0.11, 0.11) if is_error else (0.12, 0.23, 0.37),
-            sizes=(8.5, 8.0),
-        )
-        _insert_fitted_textbox(
-            page,
-            fitz.Rect(x_form0, y + 3.0, x_form1, y + 21.0),
-            form_tag,
-            fontname="hebo",
-            color=(0.73, 0.11, 0.11) if is_error else (0.12, 0.23, 0.37),
-            sizes=(8.0, 7.4, 6.8),
+            color=NOTE_RED_COLOR if is_error else (0.12, 0.23, 0.37),
+            sizes=(7.8, 7.2, 6.8),
         )
         raw_sub = (f"[ERROR] {rel_path}" if is_error else f"Source: {rel_path}") + (
             f"  |  Note: {bu_note}" if bu_note else ""
         )
-        sub_line = _truncate_text(raw_sub, 90 if not bu_note else 172)
+        sub_line = _truncate_text(raw_sub, 86 if not bu_note else 160)
         _insert_fitted_textbox(
             page,
             fitz.Rect(x_src0, y + 3.0, x_src1, y + row_h - 2.0),
             sub_line,
             fontname="hebo" if is_error else "helv",
-            color=(0.73, 0.11, 0.11) if is_error else (0.15, 0.20, 0.28),
-            sizes=(8.2, 7.6, 7.0),
+            color=NOTE_RED_COLOR if is_error else (0.15, 0.20, 0.28),
+            sizes=(8.0, 7.5, 7.0),
         )
         pg_label = f"p. {pg_num}" if pg_span == 1 else f"pp. {pg_num}-{pg_num + pg_span - 1}"
         _insert_fitted_textbox(
@@ -1327,7 +1236,7 @@ def _build_error_placeholder_pdf(
     box = fitz.Rect(48.0, 72.0, 564.0, 260.0)
     sh = page.new_shape()
     sh.draw_rect(box)
-    sh.finish(color=(0.73, 0.11, 0.11), fill=(0.99, 0.95, 0.95), width=1.5)
+    sh.finish(color=NOTE_RED_COLOR, fill=(0.99, 0.95, 0.95), width=1.5)
     sh.commit()
 
     page.insert_textbox(
@@ -1384,17 +1293,20 @@ def _load_binder_recipe_state(
 
 
 def _reconcile_recipe_rows_order(
-    rows: List[sqlite3.Row],
+    enriched_rows: List[Dict[str, Any]],
     preferred_order: List[Tuple[str, str]],
-) -> List[sqlite3.Row]:
+) -> List[Dict[str, Any]]:
     """
-    Orders included `bu_recipes` rows according to `preferred_order`, dropping
-    any stale/excluded pairs and appending newly included items deterministically.
+    Orders included `bu_recipes` items according to `preferred_order` when a
+    saved/draft order exists; otherwise sorts by metadata A-K taxonomy.
     """
-    by_pair: Dict[Tuple[str, str], sqlite3.Row] = {
-        (r["item_key"], r["rel_path"]): r for r in rows
+    if not preferred_order:
+        return sorted(enriched_rows, key=_taxonomy_sort_key)
+
+    by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {
+        (r["item_key"], r["rel_path"]): r for r in enriched_rows
     }
-    ordered_rows: List[sqlite3.Row] = []
+    ordered_rows: List[Dict[str, Any]] = []
     seen: Set[Tuple[str, str]] = set()
 
     for pair in preferred_order:
@@ -1402,12 +1314,10 @@ def _reconcile_recipe_rows_order(
             seen.add(pair)
             ordered_rows.append(by_pair[pair])
 
-    for r in rows:
-        pair = (r["item_key"], r["rel_path"])
-        if pair not in seen:
-            seen.add(pair)
-            ordered_rows.append(r)
-
+    remaining = [
+        r for r in enriched_rows if (r["item_key"], r["rel_path"]) not in seen
+    ]
+    ordered_rows.extend(sorted(remaining, key=_taxonomy_sort_key))
     return ordered_rows
 
 
@@ -1426,24 +1336,37 @@ def compile_master_binder(
 ) -> Tuple[Optional[bytes], Dict[str, Any]]:
     """
     Loads all `is_included = 1` recipes for `(qbo_id, tax_year)`, reconciles their
-    order against `bu_binder_recipes` (or optional draft overrides), executes each
-    recipe against its SharePoint source file, prepends a clickable Cover Sheet &
-    Table of Contents (with `binder_note`), sets PDF outline bookmarks, and returns
+    order against `draft_ordered_items` / `bu_binder_recipes` (or defaults to
+    metadata A-K taxonomy order), executes each recipe against its SharePoint source
+    file, prepends a clickable Cover Sheet & Table of Contents (with Taxonomy
+    metadata column & `binder_note`), sets PDF outline bookmarks, and returns
     `(pdf_bytes, summary_meta)`.
 
     If there are 0 included recipes for the client, returns `(None, {"recipe_count": 0, ...})`.
     """
     ts = archived_at or utc_now_iso()
-    rows = conn.execute(
-        """
-        SELECT item_key, rel_path, source_sha256, source_sp_unique_id,
-               bookmark_title, recipe_json, updated_by
-        FROM bu_recipes
-        WHERE qbo_id = ? AND tax_year = ? AND is_included = 1
-        ORDER BY item_key ASC, rel_path ASC
-        """,
-        (qbo_id, tax_year),
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            """
+            SELECT item_key, rel_path, doc_class, source_sha256, source_sp_unique_id,
+                   bookmark_title, recipe_json, updated_by
+            FROM bu_recipes
+            WHERE qbo_id = ? AND tax_year = ? AND is_included = 1
+            ORDER BY item_key ASC, rel_path ASC
+            """,
+            (qbo_id, tax_year),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            """
+            SELECT item_key, rel_path, source_sha256, source_sp_unique_id,
+                   bookmark_title, recipe_json, updated_by
+            FROM bu_recipes
+            WHERE qbo_id = ? AND tax_year = ? AND is_included = 1
+            ORDER BY item_key ASC, rel_path ASC
+            """,
+            (qbo_id, tax_year),
+        ).fetchall()
 
     if not rows:
         return None, {
@@ -1453,20 +1376,20 @@ def compile_master_binder(
             "warnings": [],
         }
 
-    manual_num_by_key: Dict[str, Any] = {}
+    ann_doc_class_by_key: Dict[str, Optional[str]] = {}
     try:
         ann_rows = conn.execute(
             """
-            SELECT item_key, manual_checklist_num
+            SELECT item_key, doc_class
             FROM preparer_annotations
-            WHERE qbo_id = ? AND tax_year = ? AND manual_checklist_num IS NOT NULL
+            WHERE qbo_id = ? AND tax_year = ? AND doc_class IS NOT NULL
             """,
             (qbo_id, tax_year),
         ).fetchall()
         for ar in ann_rows:
-            manual_num_by_key[str(ar["item_key"])] = ar["manual_checklist_num"]
+            ann_doc_class_by_key[str(ar["item_key"])] = ar["doc_class"]
     except sqlite3.OperationalError:
-        manual_num_by_key = {}
+        ann_doc_class_by_key = {}
 
     saved_order, saved_note = _load_binder_recipe_state(conn, qbo_id, tax_year)
 
@@ -1487,9 +1410,35 @@ def compile_master_binder(
         else saved_note
     )
 
-    ordered_rows = _reconcile_recipe_rows_order(list(rows), preferred_order)
-
     ctx_map = slot_context_by_key or {}
+    enriched_rows: List[Dict[str, Any]] = []
+    for r in rows:
+        item_key = str(r["item_key"])
+        rel_path = str(r["rel_path"])
+        bookmark_title = str(r["bookmark_title"] or "").strip()
+        recipe_doc_class = r["doc_class"] if "doc_class" in r.keys() else None
+        ann_doc_class = ann_doc_class_by_key.get(item_key)
+        slot_ctx = ctx_map.get(item_key) or {}
+        taxonomy = _resolve_taxonomy_metadata(
+            recipe_doc_class=recipe_doc_class,
+            ann_doc_class=ann_doc_class,
+            slot_ctx=slot_ctx,
+        )
+        enriched_rows.append(
+            {
+                "item_key": item_key,
+                "rel_path": rel_path,
+                "taxonomy": taxonomy,
+                "source_sha256": r["source_sha256"],
+                "source_sp_unique_id": r["source_sp_unique_id"],
+                "bookmark_title": bookmark_title,
+                "recipe_json": r["recipe_json"],
+                "updated_by": r["updated_by"],
+            }
+        )
+
+    ordered_rows = _reconcile_recipe_rows_order(enriched_rows, preferred_order)
+
     rendered_fragments: List[Tuple[Dict[str, Any], fitz.Document]] = []
     warnings: List[str] = []
 
@@ -1497,12 +1446,11 @@ def compile_master_binder(
         for idx, r in enumerate(ordered_rows, start=1):
             item_key = r["item_key"]
             rel_path = r["rel_path"]
-            bookmark_title = (r["bookmark_title"] or "").strip() or f"{idx}. {rel_path}"
+            taxonomy = r["taxonomy"]
+            bookmark_title = r["bookmark_title"] or f"{idx}. {rel_path}"
             recipe_actor = (r["updated_by"] or archived_by or "").strip()
-            chk_ref = _resolve_checklist_ref(item_key, manual_num_by_key.get(item_key))
 
             slot_ctx = ctx_map.get(item_key) or {}
-            form_tag = _extract_form_tag(slot_ctx, bookmark_title)
             exec_ctx = {
                 "client_name": client_name,
                 "tax_year": tax_year,
@@ -1531,8 +1479,7 @@ def compile_master_binder(
                 )
                 entry_meta = {
                     "title": bookmark_title,
-                    "chk_ref": chk_ref,
-                    "form": form_tag,
+                    "taxonomy": taxonomy,
                     "rel_path": resolved_rp,
                     "note": recipe_dict["banner"]["note"],
                     "page_count": len(frag_doc),
@@ -1547,8 +1494,7 @@ def compile_master_binder(
                 err_doc = _build_error_placeholder_pdf(bookmark_title, rel_path, str(exc))
                 entry_meta = {
                     "title": f"[ERROR] {bookmark_title}",
-                    "chk_ref": chk_ref,
-                    "form": form_tag,
+                    "taxonomy": taxonomy,
                     "rel_path": rel_path,
                     "note": str(exc),
                     "page_count": len(err_doc),
@@ -1609,9 +1555,10 @@ def compile_master_binder(
 
         outline_toc: List[List[Any]] = [[1, "Cover & Table of Contents", 1]]
         for meta in toc_entries:
-            chk_ref = meta.get("chk_ref")
-            prefix = f"[{chk_ref}] " if chk_ref and chk_ref != "-" else ""
-            outline_toc.append([1, f"{prefix}{meta['title']}", int(meta["start_page"])])
+            tax_code = str(meta.get("taxonomy") or "-")
+            tax_label = _format_taxonomy_label(tax_code)
+            label = f"[{tax_label}] {meta['title']}" if tax_label != "-" else meta["title"]
+            outline_toc.append([1, label, int(meta["start_page"])])
         master.set_toc(outline_toc)
 
         pdf_bytes = master.tobytes(deflate=True)

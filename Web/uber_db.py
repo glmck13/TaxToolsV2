@@ -6,24 +6,27 @@ Inspection Subcommands:
   summary                                     High-level table counts, readiness breakdown, and workflow queue
   schema [table]                              Print live SQLite DDL (tables & indexes) from sqlite_master
   check                                       Run PRAGMA integrity_check and foreign_key_check
-  list                                        List all engaged clients for the target tax year
+  list [--readiness <status>]                 List all engaged clients for the target tax year
+  diff-readiness                              Show clients where human readiness differs from AI seed/tier
   show <qbo_id> [--json]                      Inspect full state (engaged, workflow, recon, files, annotations, recipes, aliases)
-  recon <qbo_id> [--hide-ignored]             Pretty-print checklist & extra uploads reconciliation summary
-  files <qbo_id> [--json]                     Inspect cached file_extractions for a client
+  recon <qbo_id> [--class <code>] [--hide-k] [--nuggets]
+                                              Pretty-print checklist & extra uploads reconciliation with A-K doc_class
+  taxonomy <qbo_id>                           Summarize A-K doc_class distribution, flags, and slot status
+  files <qbo_id> [--filter <str>] [--json]    Inspect cached file_extractions for a client
   annotations <qbo_id>                        Inspect preparer_annotations for a client
   recipes <qbo_id> [--json]                   Inspect declarative bu_recipes for a client
 
 Patch & Maintenance Subcommands:
   init [--reset]                              Create uber_state.db and initialize schema (optional --reset wipes existing)
-  add-client <qbo_id> [<qbo_id> ...]          Manually enroll one or more engaged clients (resolves from qbosp.csv)
-  set-stage <qbo_id> <stage>                  Update client_workflow.lifecycle_stage (and optional --preparer)
+  add-client <qbo_id> [<qbo_id> ...]          Manually enroll one or more engaged clients (defaults to Incomplete)
+  set-readiness <qbo_id> <status>             Set collapsed client_workflow readiness (Incomplete, Ready_For_Prep, In_Progress, Done)
   queue-refresh <qbo_id> [<qbo_id> ...]         Flag client_workflow.refresh_pending = 1 for immediate daemon pickup
   set-pa-flag <qbo_id> <0|1>                  Set or clear client_workflow.pa_event_pending
-  clear-error [<qbo_id> | --all]              Clear client_workflow.last_error without resetting stage/cache
-  set-annotation <qbo_id> <item_key>          Create or update a preparer_annotations row
+  clear-error [<qbo_id> | --all]              Clear client_workflow.last_error without resetting cache
+  set-annotation <qbo_id> <item_key>          Create or update a preparer_annotations row (including optional --doc-class)
   clear-annotation <qbo_id> <key>             Delete a preparer_annotations row (or --all for client)
   clear-recipe <qbo_id> [<key> <rel_path>]    Delete a bu_recipes row (or --all for client)
-  reset-client <qbo_id> [<qbo_id> ...]          Purge cached extractions & reconciliation, reset workflow to Intake + refresh
+  reset-client <qbo_id> [<qbo_id> ...]          Purge cached extractions & reconciliation, reset to Incomplete + refresh
   delete-client <qbo_id> --yes                Cascade-delete client from engaged_clients and all child tables
   vacuum                                      Checkpoint WAL and run VACUUM on uber_state.db
   sql "<query>"                               Execute an ad-hoc read/write SQL statement (commits if write)
@@ -35,12 +38,13 @@ import os
 import re
 import sqlite3
 import sys
+from collections import Counter
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import uber_config  # noqa: F401  # Ensures .env is loaded before resolving DB/year
+import uber_core
 from uber_core import (
-    VALID_LIFECYCLE_STAGES,
     VALID_TA_DISPOSITIONS,
     connect_db,
     ensure_workflow_row,
@@ -50,6 +54,41 @@ from uber_core import (
     recompute_effective_reconciliation_stats,
     upsert_engaged_client,
     utc_now_iso,
+)
+
+DOC_CLASS_ORDER: Tuple[str, ...] = (
+    "A",
+    "AA",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "K",
+)
+
+DOC_CLASS_LABELS: Dict[str, str] = {
+    "A": "Tax Organizer / Questionnaire",
+    "AA": "W-2",
+    "B": "1099-INT",
+    "C": "1099-DIV",
+    "D": "1099-R, Pension & IRA",
+    "E": "SSA / Alimony / Misc Income",
+    "F": "Schedule C & 1099-NEC",
+    "G": "Schedule D & 1099-B",
+    "H": "Schedule E & K-1",
+    "I": "Schedule A / Itemized",
+    "K": "Other / Exclude",
+}
+
+VALID_DOC_CLASSES = getattr(uber_core, "VALID_DOC_CLASSES", set(DOC_CLASS_ORDER))
+VALID_READINESS_STATUSES = getattr(
+    uber_core,
+    "VALID_READINESS_STATUSES",
+    {"Incomplete", "Ready_For_Prep", "In_Progress", "Done"},
 )
 
 
@@ -100,6 +139,11 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set:
+    rows = conn.execute(f"PRAGMA table_info({table});").fetchall()
+    return {r["name"] for r in rows}
+
+
 def require_engaged(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> sqlite3.Row:
     row = get_engaged_client(conn, qbo_id, tax_year)
     if not row:
@@ -112,6 +156,41 @@ def _pretty_json(raw_text: str, indent: int = 2) -> str:
         return json.dumps(json.loads(raw_text), indent=indent)
     except Exception:
         return raw_text
+
+
+def _load_recon_payload(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Tuple[Optional[sqlite3.Row], Optional[dict]]:
+    rec = conn.execute(
+        """
+        SELECT state_hash, readiness_tier, blocker_count, matched_count, partial_count,
+               missing_count, total_slots, extra_uploads_count, completion_pct,
+               reconciliation_json, last_client_upload_at, last_openai_scan_at, updated_at
+        FROM client_reconciliations
+        WHERE qbo_id = ? AND tax_year = ?;
+        """,
+        (qbo_id, tax_year),
+    ).fetchone()
+    if not rec:
+        return None, None
+    try:
+        data = json.loads(rec["reconciliation_json"])
+    except Exception as exc:
+        die(f"Corrupt reconciliation_json for ({qbo_id}, {tax_year}): {exc}")
+        return rec, None
+    return rec, data
+
+
+def _doc_class_sort_key(code: str) -> Tuple[int, str]:
+    c = (code or "").strip().upper()
+    if c in DOC_CLASS_ORDER:
+        return (DOC_CLASS_ORDER.index(c), c)
+    return (len(DOC_CLASS_ORDER), c or "?")
+
+
+def _ai_tier_to_seed_status(tier: Optional[str]) -> str:
+    t = (tier or "").strip()
+    if t in ("Ready", "Prep_Startable"):
+        return "Ready_For_Prep"
+    return "Incomplete"
 
 
 # =============================================================================
@@ -181,7 +260,27 @@ def cmd_summary(conn: sqlite3.Connection, db_path: Path, tax_year: str) -> None:
         cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} {where};", (tax_year,)).fetchone()[0]
         print(f"  {tbl:<24} {cnt}")
 
-    print("\nReadiness Breakdown:")
+    wf_cols = _table_columns(conn, "client_workflow")
+    status_col = "readiness_status" if "readiness_status" in wf_cols else "lifecycle_stage"
+
+    print(f"\nWorkflow Readiness Breakdown ({status_col}):")
+    statuses = conn.execute(
+        f"""
+        SELECT COALESCE({status_col}, 'Incomplete') AS st, COUNT(*) AS cnt
+        FROM client_workflow
+        WHERE tax_year = ?
+        GROUP BY st
+        ORDER BY st;
+        """,
+        (tax_year,),
+    ).fetchall()
+    if statuses:
+        for r in statuses:
+            print(f"  {r['st']:<24} {r['cnt']}")
+    else:
+        print("  (none)")
+
+    print("\nAI Seed / Advisory Tier Breakdown:")
     tiers = conn.execute(
         """
         SELECT readiness_tier, COUNT(*) AS cnt
@@ -198,49 +297,43 @@ def cmd_summary(conn: sqlite3.Connection, db_path: Path, tax_year: str) -> None:
     else:
         print("  (none)")
 
-    print("\nLifecycle Stage Breakdown:")
-    stages = conn.execute(
-        """
-        SELECT lifecycle_stage, COUNT(*) AS cnt
-        FROM client_workflow
-        WHERE tax_year = ?
-        GROUP BY lifecycle_stage
-        ORDER BY lifecycle_stage;
-        """,
-        (tax_year,),
-    ).fetchall()
-    if stages:
-        for r in stages:
-            print(f"  {r['lifecycle_stage']:<24} {r['cnt']}")
-    else:
-        print("  (none)")
-
     queued = conn.execute(
         """
         SELECT
             SUM(CASE WHEN refresh_pending = 1 THEN 1 ELSE 0 END) AS ref_cnt,
             SUM(CASE WHEN pa_event_pending = 1 THEN 1 ELSE 0 END) AS pa_cnt,
+            SUM(CASE WHEN archived_at IS NOT NULL AND archived_at != '' THEN 1 ELSE 0 END) AS arch_cnt,
             SUM(CASE WHEN last_error IS NOT NULL AND last_error != '' THEN 1 ELSE 0 END) AS err_cnt
         FROM client_workflow
         WHERE tax_year = ?;
         """,
         (tax_year,),
     ).fetchone()
-    print("\nQueue & Errors:")
+    print("\nQueue, Locks & Errors:")
     print(f"  refresh_pending          {queued['ref_cnt'] or 0}")
     print(f"  pa_event_pending         {queued['pa_cnt'] or 0}")
+    print(f"  archived_locked          {queued['arch_cnt'] or 0}")
     print(f"  with last_error          {queued['err_cnt'] or 0}")
 
 
-def cmd_list(conn: sqlite3.Connection, tax_year: str) -> None:
+def cmd_list(conn: sqlite3.Connection, tax_year: str, readiness_filter: Optional[str]) -> None:
+    wf_cols = _table_columns(conn, "client_workflow")
+    status_col = "readiness_status" if "readiness_status" in wf_cols else "lifecycle_stage"
+    override_expr = (
+        "COALESCE(w.readiness_override_by, '')"
+        if "readiness_override_by" in wf_cols
+        else "''"
+    )
+
     rows = conn.execute(
-        """
+        f"""
         SELECT
             e.qbo_id,
             e.client_name,
             e.source_type,
-            COALESCE(w.lifecycle_stage, 'Missing_WF') AS lifecycle_stage,
-            COALESCE(r.readiness_tier, 'Unscanned') AS readiness_tier,
+            COALESCE(w.{status_col}, 'Incomplete') AS readiness_status,
+            {override_expr} AS override_by,
+            COALESCE(r.readiness_tier, 'Unscanned') AS ai_tier,
             COALESCE(r.matched_count, 0) AS matched_count,
             COALESCE(r.total_slots, 0) AS total_slots,
             COALESCE(r.extra_uploads_count, 0) AS extra_uploads_count,
@@ -248,6 +341,7 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str) -> None:
              WHERE b.qbo_id = e.qbo_id AND b.tax_year = e.tax_year AND b.is_included = 1) AS bu_count,
             COALESCE(w.refresh_pending, 0) AS refresh_pending,
             COALESCE(w.pa_event_pending, 0) AS pa_event_pending,
+            w.archived_at,
             w.last_error
         FROM engaged_clients e
         LEFT JOIN client_workflow w
@@ -260,19 +354,27 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str) -> None:
         (tax_year,),
     ).fetchall()
 
+    if readiness_filter:
+        needle = readiness_filter.strip().lower()
+        rows = [r for r in rows if (r["readiness_status"] or "").lower() == needle]
+
     if not rows:
         print(f"No engaged clients found for tax year {tax_year}.")
         return
 
     header = (
-        f"{'QBO':<6} {'SRC':<6} {'STAGE':<15} {'READINESS':<15} "
-        f"{'SLOTS':<8} {'EXTRAS':<6} {'BU':<4} {'FLAGS':<7} CLIENT NAME"
+        f"{'QBO':<6} {'SRC':<6} {'READINESS':<15} {'AI_SEED':<14} "
+        f"{'SLOTS':<8} {'EXTRAS':<6} {'BU':<4} {'FLAGS':<9} CLIENT NAME"
     )
     print(header)
     print("-" * len(header))
     for r in rows:
         slots_str = f"{r['matched_count']}/{r['total_slots']}"
         flags = []
+        if r["override_by"]:
+            flags.append("OVR")
+        if r["archived_at"]:
+            flags.append("ARCH")
         if r["refresh_pending"]:
             flags.append("REF")
         if r["pa_event_pending"]:
@@ -281,9 +383,59 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str) -> None:
             flags.append("ERR")
         flag_str = ",".join(flags) or "-"
         print(
-            f"{r['qbo_id']:<6} {r['source_type']:<6} {r['lifecycle_stage']:<15} "
-            f"{r['readiness_tier']:<15} {slots_str:<8} {r['extra_uploads_count']:<6} "
-            f"{r['bu_count']:<4} {flag_str:<7} {r['client_name']}"
+            f"{r['qbo_id']:<6} {r['source_type']:<6} {r['readiness_status']:<15} "
+            f"{r['ai_tier']:<14} {slots_str:<8} {r['extra_uploads_count']:<6} "
+            f"{r['bu_count']:<4} {flag_str:<9} {r['client_name']}"
+        )
+
+
+def cmd_diff_readiness(conn: sqlite3.Connection, tax_year: str) -> None:
+    wf_cols = _table_columns(conn, "client_workflow")
+    status_col = "readiness_status" if "readiness_status" in wf_cols else "lifecycle_stage"
+    override_expr = (
+        "COALESCE(w.readiness_override_by, '')"
+        if "readiness_override_by" in wf_cols
+        else "''"
+    )
+
+    rows = conn.execute(
+        f"""
+        SELECT
+            e.qbo_id,
+            e.client_name,
+            COALESCE(w.{status_col}, 'Incomplete') AS human_status,
+            {override_expr} AS override_by,
+            r.readiness_tier AS ai_tier,
+            r.matched_count,
+            r.total_slots
+        FROM engaged_clients e
+        INNER JOIN client_reconciliations r
+          ON e.qbo_id = r.qbo_id AND e.tax_year = r.tax_year
+        LEFT JOIN client_workflow w
+          ON e.qbo_id = w.qbo_id AND e.tax_year = w.tax_year
+        WHERE e.tax_year = ?
+        ORDER BY CAST(e.qbo_id AS INTEGER) ASC, e.qbo_id ASC;
+        """,
+        (tax_year,),
+    ).fetchall()
+
+    diffs = []
+    for r in rows:
+        expected_seed = _ai_tier_to_seed_status(r["ai_tier"])
+        if r["human_status"] != expected_seed or r["override_by"]:
+            diffs.append((r, expected_seed))
+
+    if not diffs:
+        print(f"No readiness overrides or AI divergences for tax year {tax_year}.")
+        return
+
+    print(f"Readiness overrides / AI divergences ({len(diffs)}):")
+    for r, expected_seed in diffs:
+        ovr = f"by={r['override_by']}" if r["override_by"] else "seeded"
+        print(
+            f"  QBO {r['qbo_id']:<5} | human={r['human_status']:<14} | "
+            f"ai={r['ai_tier']:<14} (seed={expected_seed:<14}) | "
+            f"{r['matched_count']}/{r['total_slots']} | {ovr} | {r['client_name']}"
         )
 
 
@@ -306,9 +458,11 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
         """,
         (qbo_id, tax_year),
     ).fetchall()
+    ann_cols = _table_columns(conn, "preparer_annotations")
+    ann_doc_sel = ", doc_class" if "doc_class" in ann_cols else ""
     annots = conn.execute(
-        """
-        SELECT item_key, ta_disposition, ta_note, bu_included, manual_checklist_num,
+        f"""
+        SELECT item_key, ta_disposition, ta_note, bu_included, manual_checklist_num{ann_doc_sel},
                updated_by, updated_at
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ?
@@ -316,9 +470,11 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
         """,
         (qbo_id, tax_year),
     ).fetchall()
+    rec_cols = _table_columns(conn, "bu_recipes")
+    rec_doc_sel = ", doc_class" if "doc_class" in rec_cols else ""
     recipes = conn.execute(
-        """
-        SELECT item_key, rel_path, suggested_filename, is_included, bookmark_title,
+        f"""
+        SELECT item_key, rel_path, suggested_filename, is_included, bookmark_title{rec_doc_sel},
                source_sha256, updated_by, updated_at
         FROM bu_recipes
         WHERE qbo_id = ? AND tax_year = ?
@@ -370,9 +526,10 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
     print(f"\n=== PREPARER ANNOTATIONS ({len(annots)}) ===")
     for a in annots:
         num_str = f"#{a['manual_checklist_num']}" if a["manual_checklist_num"] is not None else "#-"
+        doc_str = f" | doc={a['doc_class']}" if "doc_class" in a.keys() and a["doc_class"] else ""
         print(
-            f"  {a['item_key']} | {num_str:<4} | ta_disposition={a['ta_disposition']} | "
-            f"bu_included={a['bu_included']} | ta_note={a['ta_note']!r} ({a['updated_by']})"
+            f"  {a['item_key']:<28} {num_str:<4} | disp={a['ta_disposition']:<8}{doc_str} | "
+            f"bu={a['bu_included']} | note={a['ta_note']!r} ({a['updated_by']})"
         )
 
     print(f"\n=== BU RECIPES ({len(recipes)}) ===")
@@ -380,9 +537,10 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
         inc_flag = "INC" if b["is_included"] else "SKIP"
         sha_short = b["source_sha256"][:10] if b["source_sha256"] else "none"
         sugg_str = f", sugg={b['suggested_filename']!r}" if b["suggested_filename"] else ""
+        doc_str = f", class={b['doc_class']}" if "doc_class" in b.keys() and b["doc_class"] else ""
         print(
             f"  [{inc_flag}] {b['item_key']} -> {b['rel_path']} "
-            f"(title={b['bookmark_title']!r}{sugg_str}, sha={sha_short}..., by={b['updated_by']})"
+            f"(title={b['bookmark_title']!r}{doc_str}{sugg_str}, sha={sha_short}..., by={b['updated_by']})"
         )
 
     print(f"\n=== FILE ALIASES ({len(aliases)}) ===")
@@ -393,61 +551,107 @@ def cmd_show(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bo
         )
 
 
-def cmd_recon(
-    conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_all_extras: bool = True
-) -> None:
+def cmd_taxonomy(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
     engaged = require_engaged(conn, qbo_id, tax_year)
-    rec = conn.execute(
-        """
-        SELECT readiness_tier, blocker_count, matched_count, partial_count,
-               missing_count, total_slots, extra_uploads_count, completion_pct,
-               reconciliation_json, updated_at
-        FROM client_reconciliations
-        WHERE qbo_id = ? AND tax_year = ?;
-        """,
-        (qbo_id, tax_year),
-    ).fetchone()
-
-    if not rec:
+    rec, data = _load_recon_payload(conn, qbo_id, tax_year)
+    if not rec or data is None:
         print(f"({qbo_id}, {tax_year}) [{engaged['client_name']}] has not been reconciled yet.")
         return
 
-    print(
-        f"CLIENT: {engaged['client_name']} (QBO {qbo_id}, TY {tax_year}) | "
-        f"TIER: {rec['readiness_tier']} | BLOCKERS: {rec['blocker_count']} | "
-        f"MATCHED: {rec['matched_count']}/{rec['total_slots']} ({rec['completion_pct']}%)"
-    )
+    slot_counts: Counter = Counter()
+    slot_missing: Counter = Counter()
+    slot_partial: Counter = Counter()
+    extra_counts: Counter = Counter()
+    flag_counts: Counter = Counter()
 
-    try:
-        data = json.loads(rec["reconciliation_json"])
-    except Exception as exc:
-        die(f"Corrupt reconciliation_json for ({qbo_id}, {tax_year}): {exc}")
+    for s in data.get("checklist_results") or []:
+        code = (s.get("doc_class") or "?").strip().upper()
+        slot_counts[code] += 1
+        st = s.get("status") or ""
+        if st == "Partial":
+            slot_partial[code] += 1
+        elif st != "Matched":
+            slot_missing[code] += 1
+
+    for e in data.get("extra_or_unmatched_uploads") or []:
+        code = (e.get("effective_doc_class") or e.get("doc_class") or "?").strip().upper()
+        extra_counts[code] += 1
+        if e.get("flag"):
+            flag_counts[e["flag"]] += 1
+
+    codes = sorted(set(slot_counts) | set(extra_counts), key=_doc_class_sort_key)
+    print(f"A-K Taxonomy for {engaged['client_name']} (QBO {qbo_id}, TY {tax_year}):")
+    print(f"{'CLASS':<6} {'SLOTS':<7} {'PART':<6} {'OPEN':<6} {'EXTRAS':<7} DESCRIPTION")
+    print("-" * 68)
+    for code in codes:
+        desc = DOC_CLASS_LABELS.get(code, "Unmapped")
+        print(
+            f"{code:<6} {slot_counts[code]:<7} {slot_partial[code]:<6} "
+            f"{slot_missing[code]:<6} {extra_counts[code]:<7} {desc}"
+        )
+    if flag_counts:
+        print("\nFlags:", ", ".join(f"{k}={v}" for k, v in sorted(flag_counts.items())))
+
+
+def cmd_recon(
+    conn: sqlite3.Connection,
+    qbo_id: str,
+    tax_year: str,
+    class_filter: Optional[str] = None,
+    hide_k: bool = False,
+    show_nuggets: bool = False,
+) -> None:
+    engaged = require_engaged(conn, qbo_id, tax_year)
+    rec, data = _load_recon_payload(conn, qbo_id, tax_year)
+    if not rec or data is None:
+        print(f"({qbo_id}, {tax_year}) [{engaged['client_name']}] has not been reconciled yet.")
         return
 
+    target_class = (class_filter or "").strip().upper() or None
+
+    print(
+        f"CLIENT: {engaged['client_name']} (QBO {qbo_id}, TY {tax_year}) | "
+        f"AI_TIER: {rec['readiness_tier']} | "
+        f"MATCHED: {rec['matched_count']}/{rec['total_slots']} ({rec['completion_pct']}%)"
+    )
     print("SUMMARY:", data.get("executive_summary") or "(none)", "\n")
 
-    for s in data.get("checklist_results", []):
+    for s in data.get("checklist_results") or []:
+        code = (s.get("doc_class") or "?").strip().upper()
+        if target_class and code != target_class:
+            continue
+        if hide_k and code == "K":
+            continue
         text_preview = (s.get("checklist_text") or "")[:60]
         print(
-            f"[{s.get('status')}] ({s.get('blocker_severity')}) "
-            f"Slot {s.get('slot_index')}: {text_preview}"
+            f"[{code:<2}] ({s.get('status')}) Slot {s.get('slot_index')}: {text_preview}"
         )
-        for mf in s.get("matched_files", []):
+        for mf in s.get("matched_files") or []:
             page_str = f"p.{mf['page']}" if mf.get("page") else "p.-"
             print(f"    -> {mf.get('rel_path')} ({page_str}) | unique_id={mf.get('sp_unique_id')}")
         if s.get("superseded_files"):
             print(f"    Superseded: {[sf.get('rel_path') for sf in s['superseded_files']]}")
-        if s.get("mined_nuggets"):
+        if show_nuggets and s.get("mined_nuggets"):
             print(f"    Nuggets: {s['mined_nuggets']}")
 
-    extras = data.get("extra_or_unmatched_uploads", [])
-    print(f"\nEXTRAS: {len(extras)}")
+    extras = data.get("extra_or_unmatched_uploads") or []
+    filtered_extras = []
     for e in extras:
-        bucket = e.get("preparer_bucket") or "Unknown"
-        if not show_all_extras and bucket == "Ignore_Admin":
+        code = (e.get("effective_doc_class") or e.get("doc_class") or "?").strip().upper()
+        if target_class and code != target_class:
             continue
+        if hide_k and code == "K":
+            continue
+        filtered_extras.append((code, e))
+
+    print(f"\nEXTRAS: {len(filtered_extras)} shown (of {len(extras)} total)")
+    for code, e in filtered_extras:
+        page_str = f" p.{e['page']}" if e.get("page") else ""
+        flag_str = f" [{e['flag']}]" if e.get("flag") else ""
         summary_preview = (e.get("detected_summary") or "")[:70]
-        print(f"  - [{bucket}] {e.get('file_path')} -> {summary_preview}")
+        print(f"  - [{code:<2}]{flag_str} {e.get('file_path')}{page_str} -> {summary_preview}")
+        if show_nuggets and e.get("mined_nuggets"):
+            print(f"      Nuggets: {e['mined_nuggets']}")
 
 
 def cmd_files(
@@ -487,9 +691,11 @@ def cmd_files(
 
 def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
     require_engaged(conn, qbo_id, tax_year)
+    ann_cols = _table_columns(conn, "preparer_annotations")
+    doc_sel = ", doc_class" if "doc_class" in ann_cols else ""
     rows = conn.execute(
-        """
-        SELECT item_key, ta_disposition, ta_note, bu_included, manual_checklist_num,
+        f"""
+        SELECT item_key, ta_disposition, ta_note, bu_included, manual_checklist_num{doc_sel},
                updated_by, updated_at
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ?
@@ -505,19 +711,22 @@ def cmd_annotations(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Non
     print(f"Preparer annotations for ({qbo_id}, {tax_year}): {len(rows)} row(s)")
     for a in rows:
         num_str = f"#{a['manual_checklist_num']}" if a["manual_checklist_num"] is not None else "#-"
+        doc_str = f" | doc={a['doc_class']}" if "doc_class" in a.keys() and a["doc_class"] else ""
         print(
-            f"  {a['item_key']:<28} {num_str:<4} | ta_disposition={a['ta_disposition']:<18} | "
-            f"bu={a['bu_included']} | ta_note={a['ta_note']!r} "
+            f"  {a['item_key']:<28} {num_str:<4} | disp={a['ta_disposition']:<8}{doc_str} | "
+            f"bu={a['bu_included']} | note={a['ta_note']!r} "
             f"[{a['updated_by']} @ {a['updated_at']}]"
         )
 
 
 def cmd_recipes(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json: bool) -> None:
     require_engaged(conn, qbo_id, tax_year)
+    rec_cols = _table_columns(conn, "bu_recipes")
+    doc_sel = ", b.doc_class" if "doc_class" in rec_cols else ""
     rows = conn.execute(
-        """
+        f"""
         SELECT b.item_key, b.rel_path, b.suggested_filename, b.source_sha256,
-               b.source_sp_unique_id, b.is_included, b.bookmark_title,
+               b.source_sp_unique_id, b.is_included, b.bookmark_title{doc_sel},
                b.recipe_json, b.updated_by, b.updated_at,
                f.sha256 AS live_sha256
         FROM bu_recipes b
@@ -542,9 +751,10 @@ def cmd_recipes(conn: sqlite3.Connection, qbo_id: str, tax_year: str, show_json:
             freshness = "STALE_SHA"
         else:
             freshness = "CURRENT"
+        doc_str = f" | class={r['doc_class']}" if "doc_class" in r.keys() and r["doc_class"] else ""
         print(
             f"\n  [{inc_str}] [{freshness}] {r['item_key']} | {r['rel_path']}\n"
-            f"    bookmark={r['bookmark_title']!r} | suggested={r['suggested_filename']!r} | "
+            f"    bookmark={r['bookmark_title']!r}{doc_str} | suggested={r['suggested_filename']!r} | "
             f"by={r['updated_by']} @ {r['updated_at']}"
         )
         if show_json and r["recipe_json"]:
@@ -603,7 +813,10 @@ def cmd_add_client(
             sp_folder = sp_folder or entry["matched_sp_folder"]
         resolved.append((qid, client_name, sp_folder))
 
+    wf_cols = _table_columns(conn, "client_workflow")
+    has_readiness = "readiness_status" in wf_cols
     now = utc_now_iso()
+
     with conn:
         for qid, client_name, sp_folder in resolved:
             inserted = upsert_engaged_client(
@@ -614,55 +827,93 @@ def cmd_add_client(
                 sp_folder=sp_folder,
                 source_type="manual",
             )
-            conn.execute(
-                """
-                UPDATE client_workflow
-                SET refresh_pending = 1, refresh_requested_by = 'cli:add-client',
-                    refresh_requested_at = ?, updated_at = ?
-                WHERE qbo_id = ? AND tax_year = ?;
-                """,
-                (now, now, qid, tax_year),
-            )
+            if has_readiness:
+                conn.execute(
+                    """
+                    UPDATE client_workflow
+                    SET readiness_status = COALESCE(readiness_status, 'Incomplete'),
+                        refresh_pending = 1,
+                        refresh_requested_by = 'cli:add-client',
+                        refresh_requested_at = ?,
+                        updated_at = ?
+                    WHERE qbo_id = ? AND tax_year = ?;
+                    """,
+                    (now, now, qid, tax_year),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE client_workflow
+                    SET refresh_pending = 1,
+                        refresh_requested_by = 'cli:add-client',
+                        refresh_requested_at = ?,
+                        updated_at = ?
+                    WHERE qbo_id = ? AND tax_year = ?;
+                    """,
+                    (now, now, qid, tax_year),
+                )
             action = "Inserted" if inserted else "Updated"
             print(
                 f"[OK] {action} manual client ({qid}, {tax_year}): "
-                f"name={client_name!r}, folder={sp_folder!r} (refresh_pending=1)"
+                f"name={client_name!r}, folder={sp_folder!r} (Incomplete, refresh_pending=1)"
             )
 
 
-def cmd_set_stage(
+def cmd_set_readiness(
     conn: sqlite3.Connection,
     qbo_id: str,
     tax_year: str,
-    stage: str,
+    status: str,
     preparer: Optional[str],
+    actor: str,
+    clear_override: bool,
 ) -> None:
-    if stage not in VALID_LIFECYCLE_STAGES:
-        die(f"Invalid stage '{stage}'. Valid values: {', '.join(sorted(VALID_LIFECYCLE_STAGES))}")
+    if status not in VALID_READINESS_STATUSES:
+        die(
+            f"Invalid readiness status '{status}'. Valid values: "
+            f"{', '.join(sorted(VALID_READINESS_STATUSES))}"
+        )
     require_engaged(conn, qbo_id, tax_year)
 
+    wf_cols = _table_columns(conn, "client_workflow")
+    has_readiness = "readiness_status" in wf_cols
+    has_override = "readiness_override_by" in wf_cols and "readiness_override_at" in wf_cols
     now = utc_now_iso()
+
     with conn:
         ensure_workflow_row(conn, qbo_id, tax_year)
+        assignments = ["updated_at = ?"]
+        params: List[object] = [now]
+
+        if has_readiness:
+            assignments.append("readiness_status = ?")
+            params.append(status)
+        if "lifecycle_stage" in wf_cols:
+            stage_map = {
+                "Incomplete": "Intake",
+                "Ready_For_Prep": "Ready_For_Prep",
+                "In_Progress": "In_Prep",
+                "Done": "Review",
+            }
+            assignments.append("lifecycle_stage = ?")
+            params.append(stage_map.get(status, "Intake"))
         if preparer is not None:
-            conn.execute(
-                """
-                UPDATE client_workflow
-                SET lifecycle_stage = ?, assigned_preparer = ?, updated_at = ?
-                WHERE qbo_id = ? AND tax_year = ?;
-                """,
-                (stage, preparer.strip() or None, now, qbo_id, tax_year),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE client_workflow
-                SET lifecycle_stage = ?, updated_at = ?
-                WHERE qbo_id = ? AND tax_year = ?;
-                """,
-                (stage, now, qbo_id, tax_year),
-            )
-    print(f"[OK] ({qbo_id}, {tax_year}) lifecycle_stage -> {stage}")
+            assignments.append("assigned_preparer = ?")
+            params.append(preparer.strip() or None)
+        if has_override:
+            if clear_override:
+                assignments.extend(["readiness_override_by = NULL", "readiness_override_at = NULL"])
+            else:
+                assignments.extend(["readiness_override_by = ?", "readiness_override_at = ?"])
+                params.extend([actor, now])
+
+        params.extend([qbo_id, tax_year])
+        conn.execute(
+            f"UPDATE client_workflow SET {', '.join(assignments)} WHERE qbo_id = ? AND tax_year = ?;",
+            params,
+        )
+    mode = "cleared override" if clear_override else f"override by {actor}"
+    print(f"[OK] ({qbo_id}, {tax_year}) readiness -> {status} ({mode})")
 
 
 def cmd_queue_refresh(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str) -> None:
@@ -757,6 +1008,8 @@ def cmd_set_annotation(
     bu_included: Optional[int],
     manual_checklist_num: Optional[int],
     clear_checklist_num: bool,
+    doc_class: Optional[str],
+    clear_doc_class: bool,
     actor: str,
 ) -> None:
     require_engaged(conn, qbo_id, tax_year)
@@ -771,6 +1024,14 @@ def cmd_set_annotation(
         if manual_checklist_num <= 0:
             die("--checklist-num must be a positive integer.")
 
+    if doc_class is not None and clear_doc_class:
+        die("Cannot pass both --doc-class and --clear-doc-class.")
+    clean_doc_class: Optional[str] = None
+    if doc_class is not None:
+        clean_doc_class = doc_class.strip().upper()
+        if clean_doc_class not in VALID_DOC_CLASSES:
+            die(f"Invalid --doc-class '{doc_class}'. Valid values: {', '.join(DOC_CLASS_ORDER)}.")
+
     clean_disp: Optional[str] = None
     if ta_disposition is not None:
         if ta_disposition in VALID_TA_DISPOSITIONS:
@@ -781,9 +1042,16 @@ def cmd_set_annotation(
                 f"{', '.join(sorted(VALID_TA_DISPOSITIONS))}."
             )
 
+    ann_cols = _table_columns(conn, "preparer_annotations")
+    has_doc_col = "doc_class" in ann_cols
+
+    select_cols = "ta_disposition, ta_note, bu_included, manual_checklist_num"
+    if has_doc_col:
+        select_cols += ", doc_class"
+
     existing = conn.execute(
-        """
-        SELECT ta_disposition, ta_note, bu_included, manual_checklist_num
+        f"""
+        SELECT {select_cols}
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ? AND item_key = ?;
         """,
@@ -793,7 +1061,7 @@ def cmd_set_annotation(
     final_disp = (
         clean_disp
         if clean_disp is not None
-        else (existing["ta_disposition"] if existing else "Assess")
+        else (existing["ta_disposition"] if existing else "Review")
     )
     final_note = ta_note if ta_note is not None else (existing["ta_note"] if existing else "")
     final_bu = (
@@ -808,29 +1076,67 @@ def cmd_set_annotation(
     else:
         final_num = None
 
+    if clear_doc_class:
+        final_doc: Optional[str] = None
+    elif clean_doc_class is not None:
+        final_doc = clean_doc_class
+    elif existing is not None and has_doc_col:
+        final_doc = existing["doc_class"]
+    else:
+        final_doc = None
+
     now = utc_now_iso()
     with conn:
-        conn.execute(
-            """
-            INSERT INTO preparer_annotations
-                (qbo_id, tax_year, item_key, ta_disposition, ta_note, bu_included,
-                 manual_checklist_num, updated_by, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
-                ta_disposition = excluded.ta_disposition,
-                ta_note = excluded.ta_note,
-                bu_included = excluded.bu_included,
-                manual_checklist_num = excluded.manual_checklist_num,
-                updated_by = excluded.updated_by,
-                updated_at = excluded.updated_at;
-            """,
-            (qbo_id, tax_year, item_key, final_disp, final_note, final_bu, final_num, actor, now),
-        )
+        if has_doc_col:
+            conn.execute(
+                """
+                INSERT INTO preparer_annotations
+                    (qbo_id, tax_year, item_key, ta_disposition, ta_note, bu_included,
+                     manual_checklist_num, doc_class, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
+                    ta_disposition = excluded.ta_disposition,
+                    ta_note = excluded.ta_note,
+                    bu_included = excluded.bu_included,
+                    manual_checklist_num = excluded.manual_checklist_num,
+                    doc_class = excluded.doc_class,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    qbo_id,
+                    tax_year,
+                    item_key,
+                    final_disp,
+                    final_note,
+                    final_bu,
+                    final_num,
+                    final_doc,
+                    actor,
+                    now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO preparer_annotations
+                    (qbo_id, tax_year, item_key, ta_disposition, ta_note, bu_included,
+                     manual_checklist_num, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
+                    ta_disposition = excluded.ta_disposition,
+                    ta_note = excluded.ta_note,
+                    bu_included = excluded.bu_included,
+                    manual_checklist_num = excluded.manual_checklist_num,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at;
+                """,
+                (qbo_id, tax_year, item_key, final_disp, final_note, final_bu, final_num, actor, now),
+            )
         recompute_effective_reconciliation_stats(conn, qbo_id, tax_year)
     print(
         f"[OK] Saved annotation ({qbo_id}, {tax_year}, {item_key!r}): "
-        f"ta_disposition={final_disp!r}, bu_included={final_bu}, "
-        f"manual_checklist_num={final_num}, ta_note={final_note!r}"
+        f"disp={final_disp!r}, doc_class={final_doc!r}, bu={final_bu}, num={final_num}"
     )
 
 
@@ -908,7 +1214,11 @@ def cmd_reset_client(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str
     for qid in clean_ids:
         require_engaged(conn, qid, tax_year)
 
+    wf_cols = _table_columns(conn, "client_workflow")
+    has_readiness = "readiness_status" in wf_cols
+    has_override = "readiness_override_by" in wf_cols and "readiness_override_at" in wf_cols
     now = utc_now_iso()
+
     with conn:
         for qid in clean_ids:
             del_files = conn.execute(
@@ -920,28 +1230,30 @@ def cmd_reset_client(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str
                 (qid, tax_year),
             ).rowcount
             ensure_workflow_row(conn, qid, tax_year)
+
+            sets = [
+                "refresh_pending = 1",
+                "refresh_requested_by = 'cli:reset-client'",
+                "refresh_requested_at = ?",
+                "last_error = NULL",
+                "updated_at = ?",
+            ]
+            params: List[object] = [now, now]
+            if has_readiness:
+                sets.append("readiness_status = 'Incomplete'")
+            if "lifecycle_stage" in wf_cols:
+                sets.append("lifecycle_stage = 'Intake'")
+            if has_override:
+                sets.extend(["readiness_override_by = NULL", "readiness_override_at = NULL"])
+
+            params.extend([qid, tax_year])
             conn.execute(
-                """
-                UPDATE client_workflow
-                SET lifecycle_stage = 'Intake',
-                    refresh_pending = 1,
-                    refresh_requested_by = 'cli:reset-client',
-                    refresh_requested_at = ?,
-                    last_error = NULL,
-                    archived_rel_path = NULL,
-                    archived_sp_unique_id = NULL,
-                    bu_archived_rel_path = NULL,
-                    bu_archived_sp_unique_id = NULL,
-                    archived_at = NULL,
-                    archived_by = NULL,
-                    updated_at = ?
-                WHERE qbo_id = ? AND tax_year = ?;
-                """,
-                (now, now, qid, tax_year),
+                f"UPDATE client_workflow SET {', '.join(sets)} WHERE qbo_id = ? AND tax_year = ?;",
+                params,
             )
             print(
                 f"[OK] Reset ({qid}, {tax_year}): deleted {del_files} file_extractions and "
-                f"{del_rec} client_reconciliations; workflow reset to Intake + refresh_pending=1."
+                f"{del_rec} client_reconciliations; readiness -> Incomplete + refresh_pending=1."
             )
 
 
@@ -963,7 +1275,7 @@ def cmd_delete_client(conn: sqlite3.Connection, qbo_id: str, tax_year: str, conf
 def cmd_vacuum(conn: sqlite3.Connection, db_path: Path) -> None:
     before_sz = db_path.stat().st_size
     prev_iso = conn.isolation_level
-    conn.isolation_level = None  # VACUUM requires autocommit mode (outside transaction)
+    conn.isolation_level = None
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         conn.execute("VACUUM;")
@@ -1010,21 +1322,26 @@ def main() -> None:
     p_schema.add_argument("table", nargs="?", help="Optional table name to filter DDL")
 
     sub.add_parser("check", help="Run PRAGMA integrity_check and foreign_key_check")
-    sub.add_parser("list", help="List all engaged clients for the target tax year")
+
+    p_list = sub.add_parser("list", help="List all engaged clients for the target tax year")
+    p_list.add_argument("--readiness", help="Filter by readiness status")
+
+    sub.add_parser("diff-readiness", help="List clients with human overrides or AI seed divergences")
 
     p_show = sub.add_parser("show", help="Inspect full state for a single client")
     p_show.add_argument("qbo_id", help="QBO Customer ID")
     p_show.add_argument("--json", action="store_true", help="Pretty-print reconciliation_json")
 
     p_recon = sub.add_parser(
-        "recon", help="Pretty-print checklist & extra uploads reconciliation summary"
+        "recon", help="Pretty-print checklist & extra uploads reconciliation with A-K doc_class"
     )
     p_recon.add_argument("qbo_id", help="QBO Customer ID")
-    p_recon.add_argument(
-        "--hide-ignored",
-        action="store_true",
-        help="Omit Ignore_Admin items from the EXTRAS list",
-    )
+    p_recon.add_argument("--class", dest="doc_class", help="Filter slots/extras to a single A-K class")
+    p_recon.add_argument("--hide-k", action="store_true", help="Omit K (Other/Exclude) items")
+    p_recon.add_argument("--nuggets", action="store_true", help="Show mined_nuggets hints")
+
+    p_tax = sub.add_parser("taxonomy", help="Summarize A-K doc_class counts for a client")
+    p_tax.add_argument("qbo_id", help="QBO Customer ID")
 
     p_files = sub.add_parser("files", help="Inspect cached file_extractions for a client")
     p_files.add_argument("qbo_id", help="QBO Customer ID")
@@ -1053,14 +1370,20 @@ def main() -> None:
     p_add.add_argument("--name", help="Override client_name (single QBO ID only)")
     p_add.add_argument("--folder", help="Override sp_folder (single QBO ID only)")
 
-    p_stage = sub.add_parser("set-stage", help="Set client_workflow.lifecycle_stage")
-    p_stage.add_argument("qbo_id", help="QBO Customer ID")
-    p_stage.add_argument(
-        "stage",
-        choices=sorted(VALID_LIFECYCLE_STAGES),
-        help="Target lifecycle stage",
+    p_ready = sub.add_parser("set-readiness", help="Set collapsed client_workflow readiness status")
+    p_ready.add_argument("qbo_id", help="QBO Customer ID")
+    p_ready.add_argument(
+        "status",
+        choices=sorted(VALID_READINESS_STATUSES),
+        help="Target readiness status",
     )
-    p_stage.add_argument("--preparer", help="Optional assigned_preparer initials/name")
+    p_ready.add_argument("--preparer", help="Optional assigned_preparer initials/name")
+    p_ready.add_argument("--actor", default="cli", help="Actor attribution (default: 'cli')")
+    p_ready.add_argument(
+        "--clear-override",
+        action="store_true",
+        help="Clear human readiness override so future AI scans may re-seed",
+    )
 
     p_q = sub.add_parser("queue-refresh", help="Flag client_workflow.refresh_pending = 1")
     p_q.add_argument("qbo_ids", nargs="+", help="One or more QBO Customer IDs")
@@ -1088,6 +1411,12 @@ def main() -> None:
         "--clear-checklist-num",
         action="store_true",
         help="Clear manual_checklist_num to NULL",
+    )
+    p_set_ann.add_argument("--doc-class", help="Override A-K doc_class on annotation")
+    p_set_ann.add_argument(
+        "--clear-doc-class",
+        action="store_true",
+        help="Clear annotation doc_class override to NULL",
     )
     p_set_ann.add_argument("--actor", default="cli", help="Actor attribution (default: 'cli')")
 
@@ -1145,13 +1474,22 @@ def main() -> None:
         if args.cmd == "summary":
             cmd_summary(conn, db_path, tax_year)
         elif args.cmd == "list":
-            cmd_list(conn, tax_year)
+            cmd_list(conn, tax_year, args.readiness)
+        elif args.cmd == "diff-readiness":
+            cmd_diff_readiness(conn, tax_year)
         elif args.cmd == "show":
             cmd_show(conn, str(args.qbo_id).strip(), tax_year, args.json)
         elif args.cmd == "recon":
             cmd_recon(
-                conn, str(args.qbo_id).strip(), tax_year, show_all_extras=not args.hide_ignored
+                conn,
+                str(args.qbo_id).strip(),
+                tax_year,
+                class_filter=args.doc_class,
+                hide_k=args.hide_k,
+                show_nuggets=args.nuggets,
             )
+        elif args.cmd == "taxonomy":
+            cmd_taxonomy(conn, str(args.qbo_id).strip(), tax_year)
         elif args.cmd == "files":
             cmd_files(conn, str(args.qbo_id).strip(), tax_year, args.filter, args.json)
         elif args.cmd == "annotations":
@@ -1160,8 +1498,16 @@ def main() -> None:
             cmd_recipes(conn, str(args.qbo_id).strip(), tax_year, args.json)
         elif args.cmd == "add-client":
             cmd_add_client(conn, args.qbo_ids, tax_year, args.name, args.folder)
-        elif args.cmd == "set-stage":
-            cmd_set_stage(conn, str(args.qbo_id).strip(), tax_year, args.stage, args.preparer)
+        elif args.cmd == "set-readiness":
+            cmd_set_readiness(
+                conn,
+                str(args.qbo_id).strip(),
+                tax_year,
+                args.status,
+                args.preparer,
+                args.actor.strip() or "cli",
+                args.clear_override,
+            )
         elif args.cmd == "queue-refresh":
             cmd_queue_refresh(conn, args.qbo_ids, tax_year)
         elif args.cmd == "set-pa-flag":
@@ -1180,6 +1526,8 @@ def main() -> None:
                 args.bu,
                 args.checklist_num,
                 args.clear_checklist_num,
+                args.doc_class,
+                args.clear_doc_class,
                 args.actor.strip() or "cli",
             )
         elif args.cmd == "clear-annotation":

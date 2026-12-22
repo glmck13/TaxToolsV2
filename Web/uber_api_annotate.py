@@ -4,43 +4,44 @@ Preparer Annotations, Workflow & Virtual File Alias Update Endpoint.
 Method:   POST
 
 Handles:
-  1. `workflow_update`: updating `lifecycle_stage` (Intake, Ready_For_Prep, In_Prep, Review)
-     and/or `assigned_preparer` (note: transitioning to `Filed_Archived` must go through
-     `uber_api_archive.py` so the historical SharePoint HTML snapshot is generated).
-  2. `item_update`: upserting `ta_disposition`, `ta_note`, `bu_included`, and optional
-     `manual_checklist_num` in `preparer_annotations` keyed by `slot:<index>` or
+  1. `workflow_update`: updating `lifecycle_stage` (Intake, Ready_For_Prep, In_Prep, Review),
+     `assigned_preparer`, and/or `readiness_status` (note: transitioning to `Filed_Archived`
+     must go through `uber_api_archive.py` so the historical SharePoint HTML snapshot is generated).
+  2. `item_update`: upserting `ta_disposition`, `ta_note`, `doc_class`, `bu_included`, and
+     optional `manual_checklist_num` in `preparer_annotations` keyed by `slot:<index>` or
      `extra:<rel_path>[#p<page>]`, recomputing materialized `client_reconciliations`
      summary counts, and auto-promoting `Intake` -> `Ready_For_Prep` if a disposition
      change clears blockers.
-  3. `alias_update`: upserting or deleting a virtual display alias in `file_aliases`
-     keyed by `(qbo_id, tax_year, sp_unique_id)`.
+  3. `alias_update`: persisting explicit `alias_mode` (`auto_ai` | `manual` | `original`)
+     and optional `manual_name` in `file_aliases` keyed by `(qbo_id, tax_year, sp_unique_id)`.
 
 Requires non-empty `actor` initials/name for audit attribution and blocks edits with
 409 Conflict if `lifecycle_stage == 'Filed_Archived'`.
 """
 
 import re
-import sqlite3
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from uber_core import (
+    VALID_ALIAS_MODES,
     VALID_LIFECYCLE_STAGES,
+    VALID_READINESS_STATUSES,
     VALID_TA_DISPOSITIONS,
     connect_db,
-    delete_file_alias,
     get_default_tax_year,
     get_engaged_client,
+    is_valid_item_key,
+    normalize_doc_class,
     normalize_sp_unique_id,
     read_cgi_json_body,
     recompute_effective_reconciliation_stats,
     sanitize_actor,
     send_error,
     send_json,
-    upsert_file_alias,
+    set_file_alias,
     utc_now_iso,
 )
 
-ITEM_KEY_PATTERN = re.compile(r"^(?:slot:\d+|extra:.+)$")
 DIGITS_PATTERN = re.compile(r"^\d+$")
 
 
@@ -67,7 +68,7 @@ def _parse_manual_checklist_num(raw_val: object) -> Optional[int]:
 
 
 def _sync_effective_stats_and_stage(
-    conn: sqlite3.Connection,
+    conn: Any,
     qbo_id: str,
     tax_year: str,
     now_iso: str,
@@ -137,7 +138,7 @@ def main() -> None:
 
     now_iso = utc_now_iso()
     auto_promoted = False
-    alias_display_name: Optional[str] = None
+    alias_state: Optional[Dict[str, Any]] = None
     conn = connect_db()
     try:
         with conn:
@@ -195,18 +196,52 @@ def main() -> None:
                         (clean_prep, now_iso, qbo_id, tax_year),
                     )
 
+                if "readiness_status" in wf_update:
+                    raw_status = wf_update["readiness_status"]
+                    if raw_status is None or str(raw_status).strip() == "":
+                        conn.execute(
+                            """
+                            UPDATE client_workflow
+                            SET readiness_status = NULL,
+                                readiness_override_by = NULL,
+                                readiness_override_at = NULL,
+                                updated_at = ?
+                            WHERE qbo_id = ? AND tax_year = ?
+                            """,
+                            (now_iso, qbo_id, tax_year),
+                        )
+                    else:
+                        new_status = str(raw_status).strip()
+                        if new_status not in VALID_READINESS_STATUSES:
+                            send_error(
+                                f"Invalid readiness_status '{new_status}'.",
+                                status_code=400,
+                            )
+                            return
+                        conn.execute(
+                            """
+                            UPDATE client_workflow
+                            SET readiness_status = ?,
+                                readiness_override_by = ?,
+                                readiness_override_at = ?,
+                                updated_at = ?
+                            WHERE qbo_id = ? AND tax_year = ?
+                            """,
+                            (new_status, actor, now_iso, now_iso, qbo_id, tax_year),
+                        )
+
             if isinstance(item_update, dict):
                 item_key = str(item_update.get("item_key") or "").strip()
-                if not item_key or not ITEM_KEY_PATTERN.match(item_key):
+                if not item_key or not is_valid_item_key(item_key):
                     send_error(
-                        "Invalid or missing 'item_key' (must match 'slot:<index>' or 'extra:<path>').",
+                        "Invalid or missing 'item_key' (must match 'slot:<index>' or 'extra:<path>[#p<page>]').",
                         status_code=400,
                     )
                     return
 
                 existing = conn.execute(
                     """
-                    SELECT ta_disposition, ta_note, bu_included, manual_checklist_num
+                    SELECT ta_disposition, ta_note, doc_class, bu_included, manual_checklist_num
                     FROM preparer_annotations
                     WHERE qbo_id = ? AND tax_year = ? AND item_key = ?
                     """,
@@ -216,7 +251,7 @@ def main() -> None:
                 if "ta_disposition" in item_update:
                     raw_disp = item_update["ta_disposition"]
                     if raw_disp is None or str(raw_disp).strip() == "":
-                        ta_disposition = "Assess"
+                        ta_disposition = "Review"
                     else:
                         ta_disposition = str(raw_disp).strip()
                         if ta_disposition not in VALID_TA_DISPOSITIONS:
@@ -226,12 +261,27 @@ def main() -> None:
                             )
                             return
                 else:
-                    ta_disposition = existing["ta_disposition"] if existing else "Assess"
+                    ta_disposition = existing["ta_disposition"] if existing else "Review"
 
                 if "ta_note" in item_update:
                     ta_note = str(item_update["ta_note"] or "").strip()[:2000]
                 else:
                     ta_note = existing["ta_note"] if existing else ""
+
+                if "doc_class" in item_update:
+                    raw_cls = item_update["doc_class"]
+                    if raw_cls is None or str(raw_cls).strip() == "":
+                        doc_class = None
+                    else:
+                        doc_class = normalize_doc_class(raw_cls)
+                        if doc_class is None:
+                            send_error(
+                                f"Invalid doc_class '{raw_cls}' for '{item_key}'.",
+                                status_code=400,
+                            )
+                            return
+                else:
+                    doc_class = normalize_doc_class(existing["doc_class"]) if existing else None
 
                 if "bu_included" in item_update and item_update["bu_included"] is not None:
                     bu_included = 1 if bool(item_update["bu_included"]) else 0
@@ -261,11 +311,12 @@ def main() -> None:
                     """
                     INSERT INTO preparer_annotations
                         (qbo_id, tax_year, item_key, ta_disposition, ta_note,
-                         bu_included, manual_checklist_num, updated_by, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         doc_class, bu_included, manual_checklist_num, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(qbo_id, tax_year, item_key) DO UPDATE SET
                         ta_disposition = excluded.ta_disposition,
                         ta_note = excluded.ta_note,
+                        doc_class = excluded.doc_class,
                         bu_included = excluded.bu_included,
                         manual_checklist_num = excluded.manual_checklist_num,
                         updated_by = excluded.updated_by,
@@ -277,6 +328,7 @@ def main() -> None:
                         item_key,
                         ta_disposition,
                         ta_note,
+                        doc_class,
                         bu_included,
                         manual_checklist_num,
                         actor,
@@ -300,26 +352,50 @@ def main() -> None:
                     send_error("Missing required 'sp_unique_id' for alias_update.", status_code=400)
                     return
 
-                raw_display_name = alias_update.get("display_name")
-                clean_display_name = (
-                    "" if raw_display_name is None else str(raw_display_name).strip()
-                )
-                if not clean_display_name:
-                    delete_file_alias(conn, qbo_id, tax_year, sp_unique_id)
-                    alias_display_name = ""
-                else:
-                    try:
-                        alias_display_name = upsert_file_alias(
-                            conn,
-                            qbo_id,
-                            tax_year,
-                            sp_unique_id,
-                            clean_display_name,
-                            actor,
+                raw_mode = alias_update.get("alias_mode")
+                alias_mode = "auto_ai" if raw_mode is None else str(raw_mode).strip()
+                if alias_mode not in VALID_ALIAS_MODES:
+                    send_error(
+                        f"Invalid alias_mode '{alias_mode}' for alias_update.",
+                        status_code=400,
+                    )
+                    return
+
+                if alias_mode == "manual":
+                    raw_name = (
+                        alias_update["manual_name"]
+                        if "manual_name" in alias_update
+                        else alias_update.get("display_name")
+                    )
+                    clean_name = "" if raw_name is None else str(raw_name).strip()
+                    if not clean_name:
+                        send_error(
+                            "A non-empty virtual display name is required for alias_mode 'manual'.",
+                            status_code=400,
                         )
-                    except ValueError as e:
-                        send_error(str(e), status_code=400)
                         return
+                    display_name_arg: Optional[str] = clean_name
+                else:
+                    display_name_arg = None
+
+                try:
+                    saved_alias = set_file_alias(
+                        conn,
+                        qbo_id,
+                        tax_year,
+                        sp_unique_id,
+                        alias_mode,
+                        actor,
+                        display_name=display_name_arg,
+                    )
+                except ValueError as e:
+                    send_error(str(e), status_code=400)
+                    return
+
+                alias_state = {
+                    "sp_unique_id": sp_unique_id,
+                    **saved_alias,
+                }
     finally:
         conn.close()
 
@@ -331,8 +407,8 @@ def main() -> None:
         "updated_at": now_iso,
         "auto_promoted_stage": "Ready_For_Prep" if auto_promoted else None,
     }
-    if isinstance(alias_update, dict):
-        resp["alias_display_name"] = alias_display_name
+    if alias_state is not None:
+        resp["alias_state"] = alias_state
 
     send_json(resp, status_code=200)
 

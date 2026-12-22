@@ -8,18 +8,36 @@
   const ACTOR_STORAGE_KEY = "ta_uber_actor_initials";
   const BU_SYNC_CHANNEL = "ta_uber_bu_sync";
 
-  const TA_DISPOSITIONS = [
-    "Assess",
-    "Keep",
-    "Skip",
+  const TA_CLASSIFICATIONS = [
+    "Include",
+    "Review",
+    "Exclude",
   ];
+
+  const READINESS_STATUSES = [
+    "Incomplete",
+    "Ready_For_Prep",
+    "In_Progress",
+    "Done",
+  ];
+
+  const DOC_CLASS_LABELS = {
+    A: "Tax Organizer / Questionnaire", AA: "W-2", B: "1099-INT", C: "1099-DIV",
+    D: "1099-R, Pension & IRA", E: "SSA / Alimony / Misc Income",
+    F: "Schedule C & 1099-NEC", G: "Schedule D & 1099-B", H: "Schedule E & K-1",
+    I: "Schedule A / Itemized", K: "Other / Exclude",
+  };
+  const formatTaxonomyLabel = (raw) => {
+    const code = String(raw ?? "").trim();
+    const desc = DOC_CLASS_LABELS[code.toUpperCase()];
+    return desc && !code.toLowerCase().includes(desc.toLowerCase()) ? `${code}: ${desc}` : code;
+  };
 
   const state = {
     taxYear: "2026",
     actor: "",
     rosterData: null,
-    tierFilter: "ALL",
-    stageFilter: "ALL",
+    readinessFilter: "ALL",
     searchQuery: "",
     pendingOnly: false,
     sortCol: "client_name",
@@ -28,11 +46,13 @@
     totalPages: 1,
     pageSize: "25",
     activeClient: null,
+    lastBuReturnTarget: null,
     wpSearchQuery: "",
     taDispositionFilter: "ALL",
     hideIgnored: false,
     wpSortCol: "checklist_num",
     wpSortDir: "asc",
+    selectedWpKeys: new Set(),
     buEditor: {
       isOpen: false,
       qboId: "",
@@ -47,6 +67,7 @@
       previewObjectUrl: null,
       activeTab: "original",
       isArchived: false,
+      initialReviewerNote: "",
     },
     binderEditor: {
       isOpen: false,
@@ -178,6 +199,50 @@
     btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
   }
 
+  function closeAliasMenus() {
+    document.querySelectorAll(".alias-menu.open").forEach((menu) => {
+      menu.classList.remove("open");
+      const toggle = menu.previousElementSibling;
+      if (toggle && toggle.classList.contains("alias-menu-toggle")) {
+        toggle.setAttribute("aria-expanded", "false");
+      }
+    });
+  }
+
+  function closeTaxonomyMenus() {
+    document.querySelectorAll(".taxonomy-menu.open").forEach((menu) => {
+      menu.classList.remove("open");
+      menu.style.left = "";
+      menu.style.top = "";
+      const wrap = menu.closest(".taxonomy-menu-wrap");
+      const trigger = wrap ? wrap.querySelector(".taxonomy-trigger") : null;
+      if (trigger) {
+        trigger.setAttribute("aria-expanded", "false");
+      }
+    });
+  }
+
+  function positionTaxonomyMenu(trigger, menu) {
+    const rect = trigger.getBoundingClientRect();
+    const menuWidth = Math.max(menu.offsetWidth || 240, 240);
+    const menuHeight = Math.min(menu.scrollHeight || 300, 320);
+    const pad = 8;
+
+    let left = rect.left;
+    if (left + menuWidth > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - menuWidth - pad);
+    }
+
+    let top = rect.bottom + 4;
+    if (top + menuHeight > window.innerHeight - pad) {
+      const above = rect.top - menuHeight - 4;
+      top = above >= pad ? above : Math.max(pad, window.innerHeight - menuHeight - pad);
+    }
+
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
   function requireActor() {
     const actor = ($("actorInput").value || "").trim();
     if (!actor) {
@@ -214,21 +279,36 @@
     return data;
   }
 
-  function renderReadinessBadge(tier, blockerCount = 0) {
-    if (tier === "Ready") {
-      return '<span class="badge badge-ready">Ready</span>';
+  function formatReadinessLabel(status) {
+    switch (status) {
+      case "Ready_For_Prep":
+        return "Ready for Prep";
+      case "In_Progress":
+        return "In Progress";
+      case "Done":
+        return "Done";
+      case "Filed_Archived":
+        return "Filed & Archived";
+      default:
+        return "Incomplete";
     }
-    if (tier === "Prep_Startable") {
-      return '<span class="badge badge-startable">Prep Startable</span>';
-    }
-    if (tier === "Not_Scanned") {
-      return '<span class="badge badge-muted">Not Scanned</span>';
-    }
-    const label = blockerCount > 0 ? `Blocked (${blockerCount})` : "Blocked";
-    return `<span class="badge badge-blocked">${escapeHtml(label)}</span>`;
   }
 
-  function renderAiDispositionBadge(disp) {
+  function renderReadinessStatusBadge(status, aiTier = "", blockerCount = 0) {
+    let cls = "badge-blocked";
+    if (status === "Ready_For_Prep") cls = "badge-ready";
+    else if (status === "In_Progress") cls = "badge-progress";
+    else if (status === "Done") cls = "badge-done";
+    else if (status === "Filed_Archived") cls = "badge-archived";
+
+    let label = formatReadinessLabel(status);
+    if (status === "Incomplete" && aiTier === "Blocked" && blockerCount > 0) {
+      label = `Incomplete (${blockerCount})`;
+    }
+    return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+  }
+
+  function renderAiClassificationBadge(disp) {
     const cls =
       disp === "Include"
         ? "badge-ready"
@@ -258,16 +338,37 @@
     `;
   }
 
+  function renderSupersededHtml(supersededFiles) {
+    if (!Array.isArray(supersededFiles) || supersededFiles.length === 0) return "";
+    const items = supersededFiles
+      .map((sf) => {
+        const label = typeof sf === "string" ? sf : sf.rel_path || sf.file_path || "";
+        return label ? `<div class="superseded-link">${escapeHtml(label)}</div>` : "";
+      })
+      .filter(Boolean)
+      .join("");
+    if (!items) return "";
+    return `<div class="superseded-box"><div>Superseded:</div>${items}</div>`;
+  }
+
   // ===========================================================================
   // ROSTER SORTING & PAGINATION HELPERS
   // ===========================================================================
   const READINESS_RANK = {
-    Blocked: 1,
-    Prep_Startable: 2,
-    Ready: 3,
-    Not_Scanned: 4,
+    Incomplete: 1,
+    Ready_For_Prep: 2,
+    In_Progress: 3,
+    Done: 4,
     Filed_Archived: 5,
   };
+
+  function resolveRosterReadiness(row) {
+    if (row.lifecycle_stage === "Filed_Archived") return "Filed_Archived";
+    const status = row.readiness_status;
+    if (READINESS_STATUSES.includes(status)) return status;
+    if (row.readiness_tier === "Ready") return "Ready_For_Prep";
+    return "Incomplete";
+  }
 
   function getSortValue(row, col) {
     switch (col) {
@@ -278,10 +379,8 @@
         return Number.isNaN(n) ? String(row.qbo_id || "") : n;
       }
       case "readiness": {
-        if (row.lifecycle_stage === "Filed_Archived") {
-          return READINESS_RANK.Filed_Archived * 1000;
-        }
-        const rank = READINESS_RANK[row.readiness_tier] ?? 99;
+        const status = resolveRosterReadiness(row);
+        const rank = READINESS_RANK[status] ?? 99;
         const blockers = row.readiness_tier === "Blocked" ? -(row.blocker_count || 0) : 0;
         return rank * 1000 + blockers;
       }
@@ -293,8 +392,6 @@
       }
       case "extras":
         return Number(row.extra_uploads_count || 0);
-      case "stage":
-        return (row.lifecycle_stage || "").toLowerCase();
       case "preparer":
         return row.assigned_preparer ? row.assigned_preparer.toLowerCase() : null;
       case "last_scanned": {
@@ -346,7 +443,7 @@
   async function loadRoster(resetPage = true) {
     showGlobalError("");
     $("rosterTableBody").innerHTML =
-      '<tr><td colspan="8" class="muted">Loading client roster...</td></tr>';
+      '<tr><td colspan="7" class="muted">Loading client roster...</td></tr>';
 
     try {
       const data = await apiGet("uber_api_roster.cgi", { tax_year: state.taxYear });
@@ -358,7 +455,7 @@
     } catch (err) {
       showGlobalError(`Failed to load triage roster: ${err.message}`);
       $("rosterTableBody").innerHTML =
-        '<tr><td colspan="8" class="muted">Error loading roster.</td></tr>';
+        '<tr><td colspan="7" class="muted">Error loading roster.</td></tr>';
     }
   }
 
@@ -366,27 +463,35 @@
     const data = state.rosterData;
     if (!data) return;
 
+    const clients = data.clients || [];
+    const counts = {
+      total: clients.length,
+      Incomplete: 0,
+      Ready_For_Prep: 0,
+      In_Progress: 0,
+      Done: 0,
+      Filed_Archived: 0,
+    };
+    for (const row of clients) {
+      const st = resolveRosterReadiness(row);
+      if (counts[st] !== undefined) counts[st] += 1;
+    }
+
     const c = data.summary_counts || {};
-    $("kpiTotal").textContent = c.total_clients ?? 0;
-    $("kpiReady").textContent = c.ready ?? 0;
-    $("kpiStartable").textContent = c.prep_startable ?? 0;
-    $("kpiBlocked").textContent = c.blocked ?? 0;
-    $("kpiNotScanned").textContent = c.not_scanned ?? 0;
-    $("kpiArchived").textContent = c.filed_archived ?? 0;
+    $("kpiTotal").textContent = c.total_clients ?? counts.total;
+    $("kpiIncomplete").textContent = c.incomplete ?? counts.Incomplete;
+    $("kpiReadyForPrep").textContent = c.ready_for_prep ?? counts.Ready_For_Prep;
+    $("kpiInProgress").textContent = c.in_progress ?? counts.In_Progress;
+    $("kpiDone").textContent = c.done ?? counts.Done;
+    $("kpiArchived").textContent = c.filed_archived ?? counts.Filed_Archived;
     $("rosterTimestamp").textContent = `Updated ${formatShortDate(data.generated_at)}`;
 
     updateSortHeaders();
 
     const q = state.searchQuery.toLowerCase();
-    const filtered = (data.clients || []).filter((row) => {
-      if (state.tierFilter === "Filed_Archived") {
-        if (row.lifecycle_stage !== "Filed_Archived") return false;
-      } else if (state.tierFilter !== "ALL") {
-        if (row.lifecycle_stage === "Filed_Archived") return false;
-        if (row.readiness_tier !== state.tierFilter) return false;
-      }
-
-      if (state.stageFilter !== "ALL" && row.lifecycle_stage !== state.stageFilter) {
+    const filtered = clients.filter((row) => {
+      const st = resolveRosterReadiness(row);
+      if (state.readinessFilter !== "ALL" && st !== state.readinessFilter) {
         return false;
       }
 
@@ -397,7 +502,7 @@
       if (q) {
         const hay = `${row.client_name} ${row.qbo_id} ${row.assigned_preparer || ""} ${
           row.sp_folder || ""
-        }`.toLowerCase();
+        } ${st}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -426,22 +531,20 @@
 
     if (pageRows.length === 0) {
       $("rosterTableBody").innerHTML =
-        '<tr><td colspan="8" class="muted">No clients match the active filters.</td></tr>';
+        '<tr><td colspan="7" class="muted">No clients match the active filters.</td></tr>';
       return;
     }
 
     $("rosterTableBody").innerHTML = pageRows
       .map((row) => {
-        const isArchived = row.lifecycle_stage === "Filed_Archived";
-        const tierBadge = isArchived
-          ? '<span class="badge badge-archived">Filed &amp; Archived</span>'
-          : renderReadinessBadge(row.readiness_tier, row.blocker_count);
+        const status = resolveRosterReadiness(row);
+        const badge = renderReadinessStatusBadge(status, row.readiness_tier, row.blocker_count);
+        const hasOverride = Boolean(row.readiness_override_by || row.readiness_override_at);
 
-        const pendingBadge = row.refresh_pending
-          ? ' <span class="badge badge-pending">Pending Update</span>'
-          : row.pa_event_pending
-          ? ' <span class="badge badge-muted">SP Queued</span>'
-          : "";
+        const flags = [];
+        if (hasOverride) flags.push('<span class="flag-pill" title="Manual readiness override">OVR</span>');
+        if (row.refresh_pending) flags.push('<span class="badge badge-pending">Pending Update</span>');
+        else if (row.pa_event_pending) flags.push('<span class="badge badge-muted">SP Queued</span>');
 
         const checklistCol =
           row.readiness_tier === "Not_Scanned"
@@ -451,12 +554,13 @@
 
         return `
           <tr class="clickable-row" data-qbo-id="${escapeHtml(row.qbo_id)}">
-            <td><strong>${escapeHtml(row.client_name)}</strong>${pendingBadge}</td>
+            <td><strong>${escapeHtml(row.client_name)}</strong></td>
             <td>${escapeHtml(row.qbo_id)}</td>
-            <td>${tierBadge}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${badge}${flags.join("")}</div>
+            </td>
             <td>${checklistCol}</td>
             <td>${row.extra_uploads_count || 0}</td>
-            <td>${escapeHtml(row.lifecycle_stage)}</td>
             <td>${escapeHtml(row.assigned_preparer || "—")}</td>
             <td class="muted">${formatShortDate(row.last_scanned_at)}</td>
           </tr>
@@ -468,9 +572,40 @@
   // ===========================================================================
   // VIEW 2: SINGLE-CLIENT MERGED WORKPAPER VIEW
   // ===========================================================================
+  function _applyBuReturnHighlight() {
+    const target = state.lastBuReturnTarget;
+    if (!target || !state.activeClient) return;
+    if (
+      String(state.activeClient.qbo_id) !== String(target.qboId) ||
+      String(state.activeClient.tax_year) !== String(target.taxYear)
+    ) {
+      return;
+    }
+
+    const rows = Array.from(document.querySelectorAll("#workpaperTableBody tr"));
+    const match = rows.find((tr) => {
+      const btn = tr.querySelector(".bu-open-btn");
+      return (
+        btn &&
+        btn.dataset.itemKey === target.itemKey &&
+        btn.dataset.relPath === target.relPath
+      );
+    });
+    state.lastBuReturnTarget = null;
+    if (!match) return;
+
+    match.classList.add("bu-row-return-highlight");
+    match.scrollIntoView({ behavior: "smooth", block: "center" });
+    window.setTimeout(() => {
+      match.classList.remove("bu-row-return-highlight");
+    }, 2400);
+  }
+
   async function openClientView(qboId, pushHash = true) {
     showGlobalError("");
     setAssignPopoverOpen(false);
+    closeAliasMenus();
+    closeTaxonomyMenus();
     $("buView").classList.add("hidden");
     $("binderView").classList.add("hidden");
     $("mainContainer").classList.remove("hidden");
@@ -481,7 +616,7 @@
     $("clientTitle").removeAttribute("title");
     $("clientStatusBadge").innerHTML = "";
     $("workpaperTableBody").innerHTML =
-      '<tr><td colspan="8" class="muted">Loading workpaper details...</td></tr>';
+      '<tr><td colspan="9" class="muted">Loading workpaper details...</td></tr>';
 
     if (pushHash) {
       window.location.hash = `client=${encodeURIComponent(qboId)}&year=${encodeURIComponent(
@@ -495,7 +630,9 @@
         tax_year: state.taxYear,
       });
       state.activeClient = data;
+      state.selectedWpKeys.clear();
       renderClientView();
+      _applyBuReturnHighlight();
     } catch (err) {
       showGlobalError(`Failed to load client #${qboId}: ${err.message}`);
     }
@@ -503,7 +640,10 @@
 
   function closeClientView() {
     setAssignPopoverOpen(false);
+    closeAliasMenus();
+    closeTaxonomyMenus();
     state.activeClient = null;
+    state.selectedWpKeys.clear();
     window.location.hash = "";
     $("clientView").classList.add("hidden");
     $("rosterView").classList.remove("hidden");
@@ -524,6 +664,31 @@
     window.open(url, "_blank");
   }
 
+  function renderFinancialRollup(rollup) {
+    const el = $("clientFinancialRollup");
+    if (!el) return;
+    if (!rollup || typeof rollup !== "object") {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    const entries = Object.entries(rollup).filter(
+      ([, v]) => v !== null && v !== undefined && v !== "" && typeof v !== "object"
+    );
+    if (entries.length === 0) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.innerHTML = entries
+      .map(([k, v]) => {
+        const label = k.replace(/_/g, " ");
+        return `<span class="rollup-chip"><span>${escapeHtml(label)}:</span><strong>${escapeHtml(v)}</strong></span>`;
+      })
+      .join("");
+    el.classList.remove("hidden");
+  }
+
   function renderClientView() {
     const c = state.activeClient;
     if (!c) return;
@@ -532,6 +697,11 @@
     const isArchived = wf.lifecycle_stage === "Filed_Archived";
     const buCount = Number(wf.bu_included_count || 0);
     const clientLogUrl = normalizeHttpUrl(wf.client_log_url);
+    const effectiveReadiness = resolveRosterReadiness({
+      lifecycle_stage: wf.lifecycle_stage,
+      readiness_status: wf.readiness_status,
+      readiness_tier: wf.readiness_tier,
+    });
 
     const titleEl = $("clientTitle");
     titleEl.textContent = `${c.client_name} (QBO #${c.qbo_id})`;
@@ -543,9 +713,11 @@
 
     const statusBadgeEl = $("clientStatusBadge");
     if (statusBadgeEl) {
-      statusBadgeEl.innerHTML = isArchived
-        ? '<span class="badge badge-archived">Filed &amp; Archived</span>'
-        : renderReadinessBadge(wf.readiness_tier, wf.blocker_count);
+      statusBadgeEl.innerHTML = renderReadinessStatusBadge(
+        effectiveReadiness,
+        wf.readiness_tier,
+        wf.blocker_count
+      );
     }
 
     const scanTooltip = [
@@ -558,7 +730,18 @@
       `<span title="${escapeHtml(scanTooltip)}">Scanned ${escapeHtml(
         formatShortDate(wf.last_scanned_at)
       )}</span>`,
+      `<span>Stage: ${escapeHtml(wf.lifecycle_stage || "Intake")}</span>`,
     ];
+    if (wf.readiness_tier) {
+      metaParts.push(`<span>AI Seed: ${escapeHtml(wf.readiness_tier)}</span>`);
+    }
+    if (wf.readiness_override_by) {
+      metaParts.push(
+        `<span>Override: ${escapeHtml(wf.readiness_override_by)} (${escapeHtml(
+          formatShortDate(wf.readiness_override_at)
+        )})</span>`
+      );
+    }
     if (clientLogUrl) {
       metaParts.push(
         `<a class="doc-link" href="${escapeHtml(
@@ -569,7 +752,7 @@
     if (c.checklist_source === "synthetic") {
       metaParts.push('<span class="badge badge-muted">New Client Baseline</span>');
     }
-    $("clientMeta").innerHTML = metaParts.join('<span>&bull;</span>');
+    $("clientMeta").innerHTML = metaParts.join("<span>&bull;</span>");
 
     const buBadge = $("buBinderCountBadge");
     if (buBadge) {
@@ -588,6 +771,8 @@
     const archBanner = $("clientArchivedBanner");
     if (isArchived) {
       setAssignPopoverOpen(false);
+      closeAliasMenus();
+      closeTaxonomyMenus();
       const spLink = wf.archived_sp_url
         ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(
             wf.archived_sp_url
@@ -613,6 +798,9 @@
     } else {
       archBanner.classList.add("hidden");
       $("clientActionButtons").classList.remove("hidden");
+      $("clientReadinessSelect").value = READINESS_STATUSES.includes(effectiveReadiness)
+        ? effectiveReadiness
+        : "Incomplete";
       $("clientStageSelect").value = wf.lifecycle_stage || "Intake";
       $("assignedPreparerInput").value = wf.assigned_preparer || "";
     }
@@ -642,6 +830,7 @@
     }
 
     $("clientExecSummary").textContent = c.executive_summary || "";
+    renderFinancialRollup(c.financial_rollup);
 
     renderWorkpaperTable();
   }
@@ -654,12 +843,15 @@
       const ann = s.annotation || {};
       const slotNum = Number(s.slot_index) + 1;
       const itemKey = `slot:${s.slot_index}`;
-      const formCat = s.expected_doc_type.trim();
+      const aiDocClass = (s.doc_class || s.expected_doc_type || "").trim();
+      const manualDocClass = (ann.doc_class || "").trim().toUpperCase();
+      const formCat = (manualDocClass || s.effective_doc_class || s.expected_doc_type || "").trim();
       const aiDisp = s.ai_disposition;
       const aiNote = s.notes || "";
-      const taDisp = ann.ta_disposition || "Assess";
+      const taDisp = ann.ta_disposition || "Review";
       const taNote = ann.ta_note || "";
       const matchedFiles = Array.isArray(s.matched_files) ? s.matched_files : [];
+      const supersededFiles = Array.isArray(s.superseded_files) ? s.superseded_files : [];
 
       if (matchedFiles.length === 0) {
         rows.push({
@@ -667,16 +859,21 @@
           checklistNum: slotNum,
           manualChecklistNum: null,
           formCategory: formCat,
+          aiDocClass,
+          hasDocClassOverride: Boolean(manualDocClass),
           relPath: "",
           spUniqueId: "",
           displayName: "",
+          aliasMode: "original",
+          manualName: "",
           sourceLabel: "—",
           spUrl: "",
           suggestedFilename: "",
-          aiDisposition: aiDisp,
+          supersededFiles,
+          aiClassification: aiDisp,
           aiNote,
           minedNuggets: s.mined_nuggets || [],
-          taDisposition: taDisp,
+          taClassification: taDisp,
           taNote,
           buIncluded: Boolean(ann.bu_included),
           buRecipe: null,
@@ -690,21 +887,28 @@
             mf.bu_recipe && mf.bu_recipe.is_included !== undefined
               ? Boolean(mf.bu_recipe.is_included)
               : Boolean(ann.bu_included);
+          const displayName = (mf.display_name || "").trim();
+          const manualName = (mf.manual_display_name || "").trim();
           rows.push({
             itemKey,
             checklistNum: slotNum,
             manualChecklistNum: null,
             formCategory: formCat,
+            aiDocClass,
+            hasDocClassOverride: Boolean(manualDocClass),
             relPath: rp,
             spUniqueId: mf.sp_unique_id || "",
-            displayName: (mf.display_name || "").trim(),
+            displayName,
+            aliasMode: mf.alias_mode || (manualName ? "manual" : "original"),
+            manualName,
             sourceLabel: label,
             spUrl: mf.sp_url || "",
             suggestedFilename: s.suggested_filename || "",
-            aiDisposition: aiDisp,
+            supersededFiles,
+            aiClassification: aiDisp,
             aiNote,
             minedNuggets: s.mined_nuggets || [],
-            taDisposition: taDisp,
+            taClassification: taDisp,
             taNote,
             buIncluded: fileBuIncluded,
             buRecipe: mf.bu_recipe || null,
@@ -724,21 +928,34 @@
         ex.bu_recipe && ex.bu_recipe.is_included !== undefined
           ? Boolean(ex.bu_recipe.is_included)
           : Boolean(ann.bu_included);
+      const displayName = (ex.display_name || "").trim();
+      const manualName = (ex.manual_display_name || "").trim();
+      const aiDocClass = (ex.doc_class || "").trim();
+      const manualDocClass = (ann.doc_class || "").trim().toUpperCase();
       rows.push({
         itemKey,
         checklistNum: null,
         manualChecklistNum: manualNum,
-        formCategory: formatBucketLabel(ex.preparer_bucket),
+        formCategory: (
+          manualDocClass ||
+          ex.effective_doc_class ||
+          formatBucketLabel(ex.preparer_bucket)
+        ).trim(),
+        aiDocClass,
+        hasDocClassOverride: Boolean(manualDocClass),
         relPath: rp,
         spUniqueId: ex.sp_unique_id || "",
-        displayName: (ex.display_name || "").trim(),
+        displayName,
+        aliasMode: ex.alias_mode || (manualName ? "manual" : "original"),
+        manualName,
         sourceLabel: label,
         spUrl: ex.sp_url || "",
         suggestedFilename: ex.suggested_filename || "",
-        aiDisposition: ex.ai_disposition,
+        supersededFiles: Array.isArray(ex.superseded_files) ? ex.superseded_files : [],
+        aiClassification: ex.ai_disposition,
         aiNote: ex.detected_summary || "",
         minedNuggets: ex.mined_nuggets || [],
-        taDisposition: ann.ta_disposition || "Assess",
+        taClassification: ann.ta_disposition || "Review",
         taNote: ann.ta_note || "",
         buIncluded: fileBuIncluded,
         buRecipe: ex.bu_recipe || null,
@@ -786,12 +1003,12 @@
         return (row.formCategory || "").toLowerCase();
       case "source_file":
         return row.relPath ? (row.displayName || row.sourceLabel || "").toLowerCase() : null;
-      case "ai_disposition":
-        return (row.aiDisposition || "").toLowerCase();
+      case "ai_classification":
+        return (row.aiClassification || "").toLowerCase();
       case "ai_note":
         return (row.aiNote || "").toLowerCase();
-      case "ta_disposition":
-        return (row.taDisposition || "Assess").toLowerCase();
+      case "ta_classification":
+        return (row.taClassification || "Review").toLowerCase();
       case "bu_recipe":
         return row.buIncluded ? 1 : 0;
       default:
@@ -868,27 +1085,67 @@
     `;
   }
 
+  function renderTaxonomyCell(row, isArchived) {
+    const label = formatTaxonomyLabel(row.formCategory || "K");
+    const aiLabel = row.aiDocClass ? formatTaxonomyLabel(row.aiDocClass) : "";
+    const titleParts = [`Taxonomy: ${row.formCategory || "K"}`];
+    if (row.hasDocClassOverride && aiLabel) {
+      titleParts.push(`AI: ${aiLabel}`);
+    }
+    const titleAttr = ` title="${escapeHtml(titleParts.join(" | "))}"`;
+
+    if (isArchived || !row.itemKey) {
+      return `<span class="doc-type-tag"${titleAttr}>${escapeHtml(label)}</span>`;
+    }
+
+    const activeCode = String(row.formCategory || "").trim().toUpperCase();
+    const optionButtons = Object.entries(DOC_CLASS_LABELS)
+      .map(([code, desc]) => {
+        const isActive = activeCode === code;
+        return `<button type="button" class="taxonomy-opt-btn ${
+          isActive ? "is-active" : ""
+        }" role="menuitem" data-item-key="${escapeHtml(
+          row.itemKey
+        )}" data-doc-class="${escapeHtml(code)}">${
+          isActive ? "&#10003; " : ""
+        }${escapeHtml(`${code}: ${desc}`)}</button>`;
+      })
+      .join("");
+
+    const resetBtn = row.hasDocClassOverride
+      ? `<button type="button" class="taxonomy-opt-btn taxonomy-reset-btn" role="menuitem" data-item-key="${escapeHtml(
+          row.itemKey
+        )}" data-doc-class="">Reset to AI taxonomy${
+          aiLabel ? ` (${escapeHtml(aiLabel)})` : ""
+        }</button>`
+      : "";
+
+    const ovrBadge = row.hasDocClassOverride
+      ? '<span class="flag-pill" title="Manual taxonomy override">OVR</span>'
+      : "";
+
+    return `
+      <div class="taxonomy-menu-wrap">
+        <button type="button" class="doc-type-tag taxonomy-trigger${
+          row.hasDocClassOverride ? " is-overridden" : ""
+        }" aria-expanded="false"${titleAttr}>${escapeHtml(label)}</button>
+        ${ovrBadge}
+        <div class="taxonomy-menu" role="menu">
+          ${optionButtons}
+          ${resetBtn}
+        </div>
+      </div>
+    `;
+  }
+
   function renderSourceFileCell(row, isArchived = false) {
+    const supersededHtml = renderSupersededHtml(row.supersededFiles);
     if (!row.relPath) {
-      return '<span class="muted">—</span>';
+      return `<span class="muted">—</span>${supersededHtml}`;
     }
 
-    const hasAlias = Boolean(row.displayName);
-    const linkText = hasAlias ? row.displayName : row.sourceLabel;
-    const linkTitle = hasAlias ? `Original SharePoint file: ${row.sourceLabel}` : "";
-    const titleAttr = linkTitle ? ` title="${escapeHtml(linkTitle)}"` : "";
-
-    const linkHtml = row.spUrl
-      ? `<a class="doc-link" href="${escapeHtml(
-          row.spUrl
-        )}" target="_blank" rel="noopener"${titleAttr}>${escapeHtml(linkText)}</a>`
-      : `<span class="doc-link"${titleAttr}>${escapeHtml(linkText)}</span>`;
-
-    if (isArchived || !row.spUniqueId) {
-      return linkHtml;
-    }
-
-    const currentBase = row.relPath.split("/").pop() || "";
+    const mode = row.aliasMode || (row.manualName ? "manual" : "original");
+    const currentBase = row.relPath.split("/").pop() || row.sourceLabel;
     const suggested = (row.suggestedFilename || "").trim();
     const hasSuggestion = Boolean(
       suggested &&
@@ -896,68 +1153,93 @@
         !row.relPath.includes(" -> ")
     );
 
-    if (hasAlias) {
-      const editBtn = `<button type="button" class="btn btn-xs alias-edit-btn" data-sp-unique-id="${escapeHtml(
-        row.spUniqueId
-      )}" data-display-name="${escapeHtml(
-        row.displayName
-      )}" title="Edit virtual display name">Edit</button>`;
-      const clearBtn = `<button type="button" class="btn btn-xs btn-danger alias-clear-btn" data-sp-unique-id="${escapeHtml(
-        row.spUniqueId
-      )}" title="Reset to original SharePoint filename">&times;</button>`;
+    const effectiveName =
+      mode === "original"
+        ? row.sourceLabel
+        : row.displayName || (mode === "auto_ai" && suggested ? suggested : row.sourceLabel);
 
-      return `
-        <div class="alias-cell-row">
-          ${linkHtml}
-          <span class="alias-actions">${editBtn}${clearBtn}</span>
-        </div>
-      `;
+    const titleParts = [`Source: ${row.sourceLabel}`, `Mode: ${mode}`];
+    if (suggested) titleParts.push(`AI: ${suggested}`);
+    const titleAttr = ` title="${escapeHtml(titleParts.join(" | "))}"`;
+
+    const linkHtml = row.spUrl
+      ? `<a class="doc-link" href="${escapeHtml(
+          row.spUrl
+        )}" target="_blank" rel="noopener"${titleAttr}>${escapeHtml(effectiveName)}</a>`
+      : `<span class="doc-link"${titleAttr}>${escapeHtml(effectiveName)}</span>`;
+
+    if (isArchived || !row.spUniqueId) {
+      return `${linkHtml}${supersededHtml}`;
     }
 
-    if (hasSuggestion) {
-      return `
-        <div class="alias-cell-row">${linkHtml}</div>
-        <div class="suggested-name-row">
-          <span class="suggested-name-code">${escapeHtml(suggested)}</span>
-          <button type="button" class="btn btn-xs btn-rename-sp alias-use-btn" data-sp-unique-id="${escapeHtml(
+    const modeLabel =
+      mode === "auto_ai" ? "AI" : mode === "manual" ? "Manual" : "Original";
+
+    const useAiBtn =
+      hasSuggestion && mode !== "auto_ai"
+        ? `<button type="button" class="btn btn-xs btn-rename-sp alias-use-btn" data-sp-unique-id="${escapeHtml(
             row.spUniqueId
-          )}" data-suggested-name="${escapeHtml(
-            suggested
-          )}" title="Use this as the virtual display name in the portal">Use Name</button>
-        </div>
-      `;
-    }
+          )}" title="Switch to Auto AI alias">Use AI</button>`
+        : "";
 
-    const renameBtn = `<button type="button" class="btn btn-xs alias-edit-btn" data-sp-unique-id="${escapeHtml(
-      row.spUniqueId
-    )}" data-display-name="${escapeHtml(
-      currentBase
-    )}" title="Set a virtual display name in the portal">Rename</button>`;
+    const editVal = row.manualName || row.displayName || "";
 
     return `
       <div class="alias-cell-row">
         ${linkHtml}
-        <span class="alias-actions">${renameBtn}</span>
+        <div class="alias-menu-wrap">
+          <button type="button" class="btn btn-xs alias-menu-toggle" aria-expanded="false" title="Alias mode: ${escapeHtml(
+            mode
+          )}">${escapeHtml(modeLabel)} &#9662;</button>
+          <div class="alias-menu" role="menu">
+            <button type="button" class="alias-mode-btn ${
+              mode === "auto_ai" ? "is-active" : ""
+            }" data-sp-unique-id="${escapeHtml(
+      row.spUniqueId
+    )}" data-alias-mode="auto_ai">${mode === "auto_ai" ? "&#10003; " : ""}Use AI name</button>
+            <button type="button" class="alias-mode-btn alias-edit-btn ${
+              mode === "manual" ? "is-active" : ""
+            }" data-sp-unique-id="${escapeHtml(
+      row.spUniqueId
+    )}" data-alias-mode="manual" data-display-name="${escapeHtml(
+      editVal
+    )}">${mode === "manual" ? "&#10003; " : ""}Enter virtual name &#9998;</button>
+            <button type="button" class="alias-mode-btn alias-clear-btn ${
+              mode === "original" ? "is-active" : ""
+            }" data-sp-unique-id="${escapeHtml(
+      row.spUniqueId
+    )}" data-alias-mode="original">${mode === "original" ? "&#10003; " : ""}Use original SharePoint name</button>
+          </div>
+        </div>
       </div>
+      ${
+        hasSuggestion && mode === "original"
+          ? `<div class="suggested-name-row">
+               <span class="suggested-name-code">${escapeHtml(suggested)}</span>
+               ${useAiBtn}
+             </div>`
+          : ""
+      }
+      ${supersededHtml}
     `;
   }
 
-  function renderTaDispositionCell(row, isArchived) {
+  function renderTaClassificationCell(row, isArchived) {
     if (isArchived) {
-      return `<span class="badge badge-muted">${escapeHtml(row.taDisposition || "Assess")}</span>`;
+      return `<span class="badge badge-muted">${escapeHtml(row.taClassification || "Review")}</span>`;
     }
-    const opts = TA_DISPOSITIONS.map(
+    const opts = TA_CLASSIFICATIONS.map(
       (opt) =>
         `<option value="${escapeHtml(opt)}" ${
-          row.taDisposition === opt ? "selected" : ""
+          row.taClassification === opt ? "selected" : ""
         }>${escapeHtml(opt)}</option>`
     ).join("");
     const dispSelectClassMap = {
-      Assess: "ta-disp-assess",
-      Keep: "ta-disp-keep",
-      Skip: "ta-disp-skip",
+      Include: "ta-disp-include",
+      Review: "ta-disp-review",
+      Exclude: "ta-disp-exclude",
     };
-    const dispKey = row.taDisposition || "Assess";
+    const dispKey = row.taClassification || "Review";
     const selectMod = dispSelectClassMap[dispKey] || "";
     return `<select class="cell-select ta-disposition-select ${selectMod}" data-item-key="${escapeHtml(
       row.itemKey
@@ -1019,6 +1301,64 @@
     return `<div style="display:flex;align-items:center;gap:4px;flex-wrap:nowrap;">${openBtn}${discardBtn}</div>`;
   }
 
+  function syncBulkDispositionUi() {
+    const bar = $("bulkDispositionBar");
+    const countEl = $("bulkSelectedCount");
+    const selectAllCb = $("selectAllWorkpaperCb");
+    if (!bar || !countEl) return;
+
+    const isArchived = (state.activeClient?.workflow || {}).lifecycle_stage === "Filed_Archived";
+    const count = state.selectedWpKeys.size;
+    countEl.textContent = `${count} selected`;
+    bar.classList.toggle("hidden", isArchived || count === 0);
+
+    const rowCbs = Array.from(document.querySelectorAll("#workpaperTableBody .wp-select-cb"));
+    if (selectAllCb) {
+      selectAllCb.disabled = isArchived || rowCbs.length === 0;
+      selectAllCb.checked = rowCbs.length > 0 && rowCbs.every((cb) => cb.checked);
+    }
+  }
+
+  async function applyBulkTaDisposition() {
+    const actor = requireActor();
+    const c = state.activeClient;
+    if (!actor || !c || state.selectedWpKeys.size === 0) return;
+
+    const nextDisp = $("bulkTaDispositionSelect").value;
+    const keys = Array.from(new Set(state.selectedWpKeys));
+    const btn = $("applyBulkDispositionBtn");
+    if (btn) btn.disabled = true;
+
+    let succeeded = 0;
+    const failed = [];
+
+    try {
+      for (const itemKey of keys) {
+        try {
+          await apiPost("uber_api_annotate.cgi", {
+            qbo_id: c.qbo_id,
+            tax_year: c.tax_year,
+            actor,
+            item_update: { item_key: itemKey, ta_disposition: nextDisp },
+          });
+          succeeded += 1;
+        } catch (err) {
+          failed.push(`${itemKey}: ${err.message}`);
+        }
+      }
+
+      state.selectedWpKeys.clear();
+      if (failed.length === 0) {
+        showToast(`Updated ${succeeded} row(s) to ${nextDisp}.`);
+      } else {
+        showToast(`Updated ${succeeded}, ${failed.length} failed.`);
+      }
+      await openClientView(c.qbo_id, false);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function renderWorkpaperTable() {
     const c = state.activeClient;
     if (!c) return;
@@ -1032,10 +1372,17 @@
 
     const q = state.wpSearchQuery.trim().toLowerCase();
     const filtered = allRows.filter((row) => {
-      if (state.hideIgnored && (row.taDisposition === "Skip" || (row.taDisposition === "Assess" && row.aiDisposition === "Ignore"))) {
+      if (
+        state.hideIgnored &&
+        (row.taClassification === "Exclude" ||
+          (row.taClassification === "Review" && row.aiClassification === "Ignore"))
+      ) {
         return false;
       }
-      if (state.taDispositionFilter !== "ALL" && row.taDisposition !== state.taDispositionFilter) {
+      if (
+        state.taDispositionFilter !== "ALL" &&
+        row.taClassification !== state.taDispositionFilter
+      ) {
         return false;
       }
       if (q) {
@@ -1045,9 +1392,11 @@
             : row.manualChecklistNum != null
             ? `#${row.manualChecklistNum} ${row.manualChecklistNum}`
             : "";
-        const hay = `${numStr} ${row.formCategory} ${row.displayName} ${row.sourceLabel} ${
-          row.suggestedFilename
-        } ${row.aiDisposition} ${row.aiNote} ${row.taDisposition} ${row.taNote}`.toLowerCase();
+        const hay = `${numStr} ${row.formCategory} ${row.aiDocClass || ""} ${row.displayName} ${row.manualName} ${
+          row.aliasMode
+        } ${row.sourceLabel} ${row.suggestedFilename} ${row.aiClassification} ${row.aiNote} ${
+          row.taClassification
+        } ${row.taNote}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1057,38 +1406,48 @@
 
     if (sorted.length === 0) {
       $("workpaperTableBody").innerHTML =
-        '<tr><td colspan="8" class="muted">No workpaper rows match the active filters.</td></tr>';
+        '<tr><td colspan="9" class="muted">No workpaper rows match the active filters.</td></tr>';
+      syncBulkDispositionUi();
       return;
     }
 
     const dispRowClassMap = {
-      Assess: "row-assess",
-      Keep: "row-keep",
-      Skip: "row-skip",
+      Include: "row-include",
+      Review: "row-review",
+      Exclude: "row-exclude",
     };
 
     $("workpaperTableBody").innerHTML = sorted
       .map((row) => {
         const chkCell = renderChecklistNumCell(row, isArchived, overlapMap.get(row.itemKey) || "");
-        const rowClass = dispRowClassMap[row.taDisposition] || "";
+        const rowClass = dispRowClassMap[row.taClassification] || "";
+        const checkedAttr = state.selectedWpKeys.has(row.itemKey) ? "checked" : "";
+        const disabledAttr = isArchived ? "disabled" : "";
 
         return `
           <tr${rowClass ? ` class="${rowClass}"` : ""}>
+            <td class="wp-select-col no-print" style="text-align:center;">
+              <input type="checkbox" class="wp-select-cb" data-item-key="${escapeHtml(
+                row.itemKey
+              )}" ${checkedAttr} ${disabledAttr}>
+            </td>
             <td style="text-align:center;white-space:nowrap;">${chkCell}</td>
-            <td><span class="doc-type-tag">${escapeHtml(row.formCategory)}</span></td>
+            <td>${renderTaxonomyCell(row, isArchived)}</td>
             <td>${renderSourceFileCell(row, isArchived)}</td>
-            <td>${renderAiDispositionBadge(row.aiDisposition)}</td>
+            <td>${renderAiClassificationBadge(row.aiClassification)}</td>
             <td>
               <div style="font-size:12px;">${escapeHtml(row.aiNote)}</div>
               ${renderNuggetsHtml(row.minedNuggets)}
             </td>
-            <td>${renderTaDispositionCell(row, isArchived)}</td>
+            <td>${renderTaClassificationCell(row, isArchived)}</td>
             <td>${renderTaNoteCell(row, isArchived)}</td>
             <td>${renderBuRecipeCell(row, isArchived)}</td>
           </tr>
         `;
       })
       .join("");
+
+    syncBulkDispositionUi();
   }
 
   // ===========================================================================
@@ -1112,17 +1471,6 @@
     el.classList.remove("hidden");
   }
 
-  function _setBuStickyWarning(msg) {
-    const el = $("buStickyWarningBanner");
-    if (!msg) {
-      el.classList.add("hidden");
-      el.textContent = "";
-      return;
-    }
-    el.textContent = msg;
-    el.classList.remove("hidden");
-  }
-
   function _findBuTargetContext(clientData, itemKey, relPath) {
     if (!clientData) return null;
 
@@ -1133,8 +1481,18 @@
           (s.matched_files || []).find((f) => f.rel_path === relPath) ||
           (s.matched_files || [])[0] ||
           {};
+        const ann = s.annotation || {};
         const docType = String(s.expected_doc_type || "").toUpperCase();
         const displayStem = (mf.display_name || relPath.split("/").pop()).replace(/\.[^.]+$/, "");
+        const effectiveDocClass = (
+          ann.doc_class ||
+          s.effective_doc_class ||
+          s.doc_class ||
+          s.expected_doc_type ||
+          ""
+        )
+          .trim()
+          .toUpperCase();
         return {
           itemKey,
           relPath,
@@ -1149,6 +1507,8 @@
           } — ${displayStem}`,
           minedNuggets: s.mined_nuggets || [],
           existingRecipeRow: mf.bu_recipe || null,
+          taDisposition: ann.ta_disposition || "Review",
+          docClass: effectiveDocClass,
         };
       }
     }
@@ -1156,7 +1516,16 @@
     for (const ex of clientData.extra_uploads || []) {
       const exKey = buildExtraItemKey(ex.file_path, ex.page);
       if (exKey === itemKey && ex.file_path === relPath) {
+        const ann = ex.annotation || {};
         const displayStem = (ex.display_name || relPath.split("/").pop()).replace(/\.[^.]+$/, "");
+        const effectiveDocClass = (
+          ann.doc_class ||
+          ex.effective_doc_class ||
+          ex.doc_class ||
+          ""
+        )
+          .trim()
+          .toUpperCase();
         return {
           itemKey,
           relPath,
@@ -1167,6 +1536,8 @@
           defaultBookmarkTitle: displayStem,
           minedNuggets: ex.mined_nuggets || [],
           existingRecipeRow: ex.bu_recipe || null,
+          taDisposition: ann.ta_disposition || "Review",
+          docClass: effectiveDocClass,
         };
       }
     }
@@ -1174,72 +1545,14 @@
     return null;
   }
 
-  function _renderStickyNoteRows(notes) {
-    const listEl = $("buStickyNotesList");
-    const items = Array.isArray(notes) ? notes : [];
-    if (items.length === 0) {
-      listEl.innerHTML = "";
-      return;
-    }
-    listEl.innerHTML = items
-      .map(
-        (sn, idx) => `
-        <div class="bu-sticky-row" data-idx="${idx}" style="flex-wrap:wrap;gap:6px;">
-          <input type="number" class="bu-sn-page" min="1" value="${Number(
-            sn.page || 1
-          )}" title="Source page number" style="width:52px;">
-          <select class="bu-sn-corner" title="Corner placement" style="flex:1;min-width:0;">
-            <option value="top-right" ${
-              (sn.corner || "top-right") === "top-right" ? "selected" : ""
-            }>Top-Right</option>
-            <option value="bottom-right" ${
-              sn.corner === "bottom-right" ? "selected" : ""
-            }>Bottom-Right</option>
-            <option value="top-left" ${
-              sn.corner === "top-left" ? "selected" : ""
-            }>Top-Left</option>
-            <option value="bottom-left" ${
-              sn.corner === "bottom-left" ? "selected" : ""
-            }>Bottom-Left</option>
-          </select>
-          <button type="button" class="btn btn-xs bu-sn-remove" title="Remove note">&times;</button>
-          <textarea class="bu-sn-text" rows="2" maxlength="1000" placeholder="Sticky note text..." style="flex:1 1 100%;min-width:0;box-sizing:border-box;font-family:inherit;font-size:12px;padding:4px 6px;border:1px solid var(--border);border-radius:4px;resize:vertical;">${escapeHtml(
-            sn.text || ""
-          )}</textarea>
-        </div>
-      `
-      )
-      .join("");
-  }
-
   function _collectRecipeFromForm() {
-    const stickyNotes = [];
-    document.querySelectorAll("#buStickyNotesList .bu-sticky-row").forEach((row) => {
-      const pg = Number(row.querySelector(".bu-sn-page")?.value || 1);
-      const corner = row.querySelector(".bu-sn-corner")?.value || "top-right";
-      const text = (row.querySelector(".bu-sn-text")?.value || "").trim();
-      if (text) {
-        stickyNotes.push({
-          page: Number.isInteger(pg) && pg >= 1 ? pg : 1,
-          corner,
-          text,
-        });
-      }
-    });
-
     const existingRecipe =
       (state.buEditor.existingRecipeRow && state.buEditor.existingRecipeRow.recipe) || {};
-    const bannerEl = $("buBannerEnabledCheckbox");
-    const bannerEnabled = bannerEl
-      ? bannerEl.checked
-      : existingRecipe.banner && existingRecipe.banner.enabled !== undefined
-      ? Boolean(existingRecipe.banner.enabled)
-      : true;
-
-    const incPage1El = $("buIncludePage1Checkbox");
-    const includePage1 = incPage1El
-      ? incPage1El.checked
-      : Boolean(existingRecipe.include_page_1);
+    const bannerEnabled =
+      existingRecipe.banner && existingRecipe.banner.enabled !== undefined
+        ? Boolean(existingRecipe.banner.enabled)
+        : true;
+    const includePage1 = Boolean(existingRecipe.include_page_1);
 
     return {
       version: 1,
@@ -1260,7 +1573,7 @@
               mined_terms: [],
               extra_terms: [],
             },
-      sticky_notes: stickyNotes,
+      sticky_notes: [],
     };
   }
 
@@ -1275,7 +1588,6 @@
     if (!ed.qboId || !ed.relPath) return;
 
     _setViewerTab("original");
-    _setBuStickyWarning("");
     $("buPageCountBadge").textContent = "Loading source document...";
 
     const params = new URLSearchParams({
@@ -1295,7 +1607,6 @@
     if (!ed.qboId || !ed.relPath) return;
 
     _setBuViewError("");
-    _setBuStickyWarning("");
     _setViewerTab("preview");
     $("buPageCountBadge").textContent = "Rendering preview...";
     $("buPreviewBtn").disabled = true;
@@ -1327,16 +1638,12 @@
 
       const srcPages = resp.headers.get("X-BU-Source-Pages") || "?";
       const outPages = resp.headers.get("X-BU-Output-Pages") || "?";
-      const stickyWarn = resp.headers.get("X-BU-Sticky-Warnings") || "";
 
       const blob = await resp.blob();
       _revokePreviewUrl();
       ed.previewObjectUrl = URL.createObjectURL(blob);
       $("buPdfIframe").src = ed.previewObjectUrl;
       $("buPageCountBadge").textContent = `Preview: ${outPages} of ${srcPages} page(s)`;
-      if (stickyWarn) {
-        _setBuStickyWarning(stickyWarn);
-      }
     } catch (err) {
       _setBuViewError(`Preview failed: ${err.message}`);
       $("buPageCountBadge").textContent = "Preview failed";
@@ -1347,12 +1654,13 @@
 
   async function openBuTabPage(qboId, taxYear, itemKey, relPath) {
     setAssignPopoverOpen(false);
+    closeAliasMenus();
+    closeTaxonomyMenus();
     $("mainContainer").classList.add("hidden");
     $("binderView").classList.add("hidden");
     $("taxYearControlWrap").classList.add("hidden");
     $("buView").classList.remove("hidden");
     _setBuViewError("");
-    _setBuStickyWarning("");
 
     const fileName = relPath.split("/").pop() || relPath;
     document.title = `BU Detail — ${fileName}`;
@@ -1375,6 +1683,8 @@
       const isArchived = (clientData.workflow || {}).lifecycle_stage === "Filed_Archived";
       const existingRow = target.existingRecipeRow;
       const savedRecipe = existingRow && existingRow.recipe ? existingRow.recipe : null;
+      const savedBinder = clientData.bu_binder_recipe || null;
+      const initialReviewerNote = savedBinder ? savedBinder.binder_note || "" : "";
 
       state.buEditor = {
         isOpen: true,
@@ -1390,6 +1700,7 @@
         previewObjectUrl: null,
         activeTab: "original",
         isArchived,
+        initialReviewerNote,
       };
 
       $("buViewSubhead").textContent = `${clientData.client_name} (${taxYear})  •  ${target.checklistLabel}  •  Source: ${target.relPath}`;
@@ -1406,6 +1717,16 @@
         freshBadge.classList.add("hidden");
       }
 
+      $("buTaDispositionSelect").value = TA_CLASSIFICATIONS.includes(target.taDisposition)
+        ? target.taDisposition
+        : "Review";
+      $("buTaxonomySelect").value = Object.prototype.hasOwnProperty.call(
+        DOC_CLASS_LABELS,
+        target.docClass
+      )
+        ? target.docClass
+        : "";
+
       $("buIncludeCheckbox").checked = existingRow ? Boolean(existingRow.is_included) : true;
       $("buBookmarkTitleInput").value = existingRow
         ? existingRow.bookmark_title || target.defaultBookmarkTitle
@@ -1416,24 +1737,14 @@
         : target.page
         ? String(target.page)
         : "";
-      if ($("buIncludePage1Checkbox")) {
-        $("buIncludePage1Checkbox").checked = savedRecipe
-          ? Boolean(savedRecipe.include_page_1)
-          : false;
-      }
 
       const bannerCfg = (savedRecipe && savedRecipe.banner) || {};
-      if ($("buBannerEnabledCheckbox")) {
-        $("buBannerEnabledCheckbox").checked =
-          bannerCfg.enabled !== undefined ? Boolean(bannerCfg.enabled) : true;
-      }
       $("buBannerNoteInput").value = bannerCfg.note || "";
-
-      _renderStickyNoteRows((savedRecipe && savedRecipe.sticky_notes) || []);
+      $("buReviewerNoteInput").value = initialReviewerNote;
 
       document
         .querySelectorAll(
-          "#buView .bu-controls-pane input, #buView .bu-controls-pane select, #buView .bu-controls-pane textarea, #buAddStickyNoteBtn"
+          "#buView .bu-controls-pane input, #buView .bu-controls-pane select, #buView .bu-controls-pane textarea"
         )
         .forEach((el) => {
           el.disabled = isArchived;
@@ -1453,9 +1764,17 @@
 
   function closeBuTab() {
     _revokePreviewUrl();
-    const { qboId, taxYear } = state.buEditor;
+    const { qboId, taxYear, itemKey, relPath } = state.buEditor;
     state.buEditor.isOpen = false;
     $("buPdfIframe").src = "about:blank";
+    if (qboId && itemKey) {
+      state.lastBuReturnTarget = {
+        qboId: String(qboId),
+        taxYear: String(taxYear || state.taxYear),
+        itemKey,
+        relPath: relPath || "",
+      };
+    }
     window.close();
     if (qboId) {
       state.taxYear = taxYear || state.taxYear;
@@ -1489,6 +1808,10 @@
 
     try {
       const recipe = _collectRecipeFromForm();
+      const taDisposition = ($("buTaDispositionSelect").value || "Review").trim();
+      const rawDocClass = ($("buTaxonomySelect").value || "").trim().toUpperCase();
+      const docClass = rawDocClass || null;
+
       await apiPost("uber_api_bu_save.cgi", {
         action: "upsert",
         qbo_id: ed.qboId,
@@ -1498,13 +1821,42 @@
         actor,
         bookmark_title: ($("buBookmarkTitleInput").value || "").trim(),
         is_included: $("buIncludeCheckbox").checked ? 1 : 0,
+        ta_disposition: taDisposition,
+        doc_class: docClass,
         source_sha256: ed.sha256,
         source_sp_unique_id: ed.spUniqueId,
         recipe,
       });
+
+      const reviewerNote = ($("buReviewerNoteInput").value || "").trim();
+      if (reviewerNote !== (ed.initialReviewerNote || "").trim()) {
+        const savedBinder = (state.activeClient && state.activeClient.bu_binder_recipe) || null;
+        const orderedItems = _reconcileBinderOrder(
+          state.activeClient || { bu_recipes: [] },
+          savedBinder ? savedBinder.ordered_items : []
+        ).map((item) => ({
+          item_key: item.item_key,
+          rel_path: item.rel_path,
+        }));
+        await apiPost("uber_api_bu_binder_save.cgi", {
+          action: "upsert",
+          qbo_id: ed.qboId,
+          tax_year: ed.taxYear,
+          actor,
+          ordered_items: orderedItems,
+          binder_note: reviewerNote,
+        });
+        ed.initialReviewerNote = reviewerNote;
+        state.binderEditor.binderNote = reviewerNote;
+        if ($("binderNoteInput")) {
+          $("binderNoteInput").value = reviewerNote;
+        }
+        _notifyParentClientTab(ed.qboId, ed.taxYear, "binder_updated");
+      }
+
       ed.existingRecipeRow = { recipe };
       $("buDeleteBtn").classList.remove("hidden");
-      showToast("Saved Backup Detail (BU) recipe.");
+      showToast("Saved Backup Detail (BU) recipe & classification.");
       _notifyParentClientTab(ed.qboId, ed.taxYear, "bu_updated");
     } catch (err) {
       _setBuViewError(`Save failed: ${err.message}`);
@@ -1625,7 +1977,6 @@
       .map(
         (item, idx) => `
         <div class="binder-order-row" data-idx="${idx}">
-          <span class="binder-order-idx">${idx + 1}.</span>
           <div class="binder-order-meta" title="${escapeHtml(item.rel_path)}">
             <div class="binder-order-title">${escapeHtml(item.bookmark_title)}</div>
             <div class="binder-order-sub">${escapeHtml(item.rel_path)}</div>
@@ -1711,6 +2062,8 @@
 
   async function openBinderTabPage(qboId, taxYear) {
     setAssignPopoverOpen(false);
+    closeAliasMenus();
+    closeTaxonomyMenus();
     $("mainContainer").classList.add("hidden");
     $("buView").classList.add("hidden");
     $("taxYearControlWrap").classList.add("hidden");
@@ -1798,6 +2151,10 @@
       });
 
       ed.binderNote = binderNote;
+      state.buEditor.initialReviewerNote = binderNote;
+      if ($("buReviewerNoteInput")) {
+        $("buReviewerNoteInput").value = binderNote;
+      }
       showToast("Saved Master BU Binder recipe.");
       _notifyParentClientTab(ed.qboId, ed.taxYear, "binder_updated");
       runBinderPreview();
@@ -2037,19 +2394,26 @@
     saveItemAnnotation(inputEl.dataset.itemKey, { manual_checklist_num: nextNum }, msg);
   }
 
-  async function saveFileAlias(spUniqueId, displayName, successMsg = "Updated virtual display name.") {
+  async function saveFileAlias(
+    spUniqueId,
+    { aliasMode = "original", manualName = "" } = {},
+    successMsg = "Updated file alias mode."
+  ) {
     const actor = requireActor();
     if (!actor || !state.activeClient || !spUniqueId) return;
+
+    const payload = {
+      sp_unique_id: spUniqueId,
+      alias_mode: aliasMode,
+      display_name: aliasMode === "manual" ? manualName : "",
+    };
 
     try {
       await apiPost("uber_api_annotate.cgi", {
         qbo_id: state.activeClient.qbo_id,
         tax_year: state.activeClient.tax_year,
         actor,
-        alias_update: {
-          sp_unique_id: spUniqueId,
-          display_name: displayName,
-        },
+        alias_update: payload,
       });
       showToast(successMsg);
       await openClientView(state.activeClient.qbo_id, false);
@@ -2088,18 +2452,20 @@
     const actor = requireActor();
     if (!actor || !state.activeClient) return;
 
+    const readinessStatus = $("clientReadinessSelect").value;
     try {
       await apiPost("uber_api_annotate.cgi", {
         qbo_id: state.activeClient.qbo_id,
         tax_year: state.activeClient.tax_year,
         actor,
         workflow_update: {
+          readiness_status: readinessStatus,
           lifecycle_stage: $("clientStageSelect").value,
           assigned_preparer: ($("assignedPreparerInput").value || "").trim(),
         },
       });
       setAssignPopoverOpen(false);
-      showToast("Updated workflow stage & preparer assignment.");
+      showToast("Updated readiness, stage & preparer assignment.");
       await openClientView(state.activeClient.qbo_id, false);
     } catch (err) {
       showToast(`Error: ${err.message}`);
@@ -2174,13 +2540,15 @@
       }
     });
 
-    // KPI tier filter cards
+    // KPI readiness filter cards
     $("kpiGrid").addEventListener("click", (e) => {
       const card = e.target.closest(".kpi-card");
       if (!card) return;
       document.querySelectorAll(".kpi-card").forEach((c) => c.classList.remove("active"));
       card.classList.add("active");
-      state.tierFilter = card.dataset.tier || "ALL";
+      const nextReadiness = card.dataset.readiness || "ALL";
+      state.readinessFilter = nextReadiness;
+      $("readinessFilter").value = nextReadiness;
       state.currentPage = 1;
       renderRoster();
     });
@@ -2191,8 +2559,12 @@
       renderRoster();
     });
 
-    $("stageFilter").addEventListener("change", (e) => {
-      state.stageFilter = e.target.value;
+    $("readinessFilter").addEventListener("change", (e) => {
+      const nextReadiness = e.target.value || "ALL";
+      state.readinessFilter = nextReadiness;
+      document.querySelectorAll(".kpi-card").forEach((c) => {
+        c.classList.toggle("active", (c.dataset.readiness || "ALL") === nextReadiness);
+      });
       state.currentPage = 1;
       renderRoster();
     });
@@ -2251,24 +2623,45 @@
     $("backToRosterBtn").addEventListener("click", closeClientView);
     $("assignToggleBtn").addEventListener("click", (e) => {
       e.stopPropagation();
+      closeAliasMenus();
+      closeTaxonomyMenus();
       const popover = $("assignPopover");
       const isCurrentlyOpen = popover && !popover.classList.contains("hidden");
       setAssignPopoverOpen(!isCurrentlyOpen);
     });
     document.addEventListener("click", (e) => {
-      const wrap = e.target.closest(".assign-wrap");
-      if (!wrap) {
+      if (!e.target.closest(".assign-wrap")) {
         setAssignPopoverOpen(false);
+      }
+      if (!e.target.closest(".alias-menu-wrap")) {
+        closeAliasMenus();
+      }
+      if (!e.target.closest(".taxonomy-menu-wrap")) {
+        closeTaxonomyMenus();
       }
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         setAssignPopoverOpen(false);
+        closeAliasMenus();
+        closeTaxonomyMenus();
         if ($("clientLogModal") && !$("clientLogModal").classList.contains("hidden")) {
           _setClientLogModalOpen(false);
         }
       }
     });
+    window.addEventListener(
+      "scroll",
+      (e) => {
+        if (e.target && e.target.closest && e.target.closest(".taxonomy-menu")) {
+          return;
+        }
+        closeTaxonomyMenus();
+      },
+      true
+    );
+    window.addEventListener("resize", closeTaxonomyMenus);
+
     $("saveWorkflowBtn").addEventListener("click", saveWorkflowAssignment);
     $("requestRefreshBtn").addEventListener("click", requestClientRefresh);
     $("buBinderCountBadge").addEventListener("click", openBuBinderEditorTab);
@@ -2290,6 +2683,21 @@
       renderWorkpaperTable();
     });
 
+    $("selectAllWorkpaperCb")?.addEventListener("change", (e) => {
+      const checked = e.target.checked;
+      document.querySelectorAll("#workpaperTableBody .wp-select-cb").forEach((cb) => {
+        if (cb.disabled) return;
+        cb.checked = checked;
+        const key = cb.dataset.itemKey;
+        if (!key) return;
+        if (checked) state.selectedWpKeys.add(key);
+        else state.selectedWpKeys.delete(key);
+      });
+      syncBulkDispositionUi();
+    });
+
+    $("applyBulkDispositionBtn")?.addEventListener("click", applyBulkTaDisposition);
+
     $("workpaperTable").querySelector("thead").addEventListener("click", (e) => {
       const th = e.target.closest("th.sortable");
       if (!th) return;
@@ -2310,7 +2718,7 @@
         saveItemAnnotation(
           el.dataset.itemKey,
           { ta_disposition: el.value },
-          `Set TA Disposition to ${el.value}.`
+          `Set TA Classification to ${el.value}.`
         );
       } else if (el.classList.contains("ta-note-input")) {
         const orig = el.dataset.origNote || "";
@@ -2319,11 +2727,22 @@
         }
       } else if (el.classList.contains("manual-num-input")) {
         saveManualChecklistNum(el);
+      } else if (el.classList.contains("wp-select-cb")) {
+        const key = el.dataset.itemKey;
+        if (key) {
+          if (el.checked) state.selectedWpKeys.add(key);
+          else state.selectedWpKeys.delete(key);
+        }
+        syncBulkDispositionUi();
       }
     });
 
     $("clientView").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target.classList.contains("ta-note-input")) {
+      if (
+        e.key === "Enter" &&
+        (e.ctrlKey || e.metaKey) &&
+        e.target.classList.contains("ta-note-input")
+      ) {
         e.preventDefault();
         e.target.blur();
       } else if (e.key === "Enter" && e.target.classList.contains("manual-num-input")) {
@@ -2335,7 +2754,27 @@
     $("clientView").addEventListener("click", (e) => {
       const btn = e.target.closest("button");
       if (!btn) return;
-      if (btn.classList.contains("bu-open-btn")) {
+      if (btn.classList.contains("taxonomy-trigger")) {
+        e.stopPropagation();
+        const wrap = btn.closest(".taxonomy-menu-wrap");
+        const menu = wrap ? wrap.querySelector(".taxonomy-menu") : null;
+        const willOpen = menu && !menu.classList.contains("open");
+        closeAliasMenus();
+        closeTaxonomyMenus();
+        if (menu && willOpen) {
+          menu.classList.add("open");
+          btn.setAttribute("aria-expanded", "true");
+          positionTaxonomyMenu(btn, menu);
+        }
+      } else if (btn.classList.contains("taxonomy-opt-btn")) {
+        closeTaxonomyMenus();
+        const nextClass = (btn.dataset.docClass || "").trim().toUpperCase();
+        saveItemAnnotation(
+          btn.dataset.itemKey,
+          { doc_class: nextClass || null },
+          nextClass ? `Set taxonomy to ${nextClass}.` : "Reset taxonomy to AI."
+        );
+      } else if (btn.classList.contains("bu-open-btn")) {
         if (!state.activeClient) return;
         const url = buildBuTabUrl(
           state.activeClient.qbo_id,
@@ -2346,30 +2785,67 @@
         window.open(url, "_blank");
       } else if (btn.classList.contains("bu-discard-btn")) {
         discardRowBuRecipe(btn.dataset.itemKey, btn.dataset.relPath);
+      } else if (btn.classList.contains("alias-menu-toggle")) {
+        e.stopPropagation();
+        const menu = btn.nextElementSibling;
+        const willOpen = menu && !menu.classList.contains("open");
+        closeAliasMenus();
+        closeTaxonomyMenus();
+        if (menu && willOpen) {
+          menu.classList.add("open");
+          btn.setAttribute("aria-expanded", "true");
+        }
       } else if (btn.classList.contains("alias-use-btn")) {
+        closeAliasMenus();
         saveFileAlias(
           btn.dataset.spUniqueId,
-          btn.dataset.suggestedName,
-          `Now displaying "${btn.dataset.suggestedName}".`
+          { aliasMode: "auto_ai" },
+          "Switched to Auto AI name."
         );
       } else if (btn.classList.contains("alias-edit-btn")) {
+        closeAliasMenus();
         const nextName = window.prompt(
-          "Edit virtual display name (leave blank to reset to original SharePoint filename):",
+          "Enter virtual display name (leave blank to use original SharePoint name):",
           btn.dataset.displayName || ""
         );
         if (nextName === null) return;
         const clean = nextName.trim();
+        if (!clean) {
+          saveFileAlias(
+            btn.dataset.spUniqueId,
+            { aliasMode: "original" },
+            "Reset to original SharePoint name."
+          );
+          return;
+        }
         saveFileAlias(
           btn.dataset.spUniqueId,
-          clean,
-          clean ? `Updated display name to "${clean}".` : "Reset to original SharePoint filename."
+          { aliasMode: "manual", manualName: clean },
+          `Set virtual name to "${clean}".`
         );
       } else if (btn.classList.contains("alias-clear-btn")) {
+        closeAliasMenus();
         saveFileAlias(
           btn.dataset.spUniqueId,
-          "",
-          "Reset to original SharePoint filename."
+          { aliasMode: "original" },
+          "Reset to original SharePoint name."
         );
+      } else if (btn.classList.contains("alias-mode-btn")) {
+        closeAliasMenus();
+        const mode = btn.dataset.aliasMode || "original";
+        if (mode === "auto_ai") {
+          saveFileAlias(
+            btn.dataset.spUniqueId,
+            { aliasMode: "auto_ai" },
+            "Switched to Auto AI name."
+          );
+        } else if (mode !== "manual") {
+          saveFileAlias(
+            btn.dataset.spUniqueId,
+            { aliasMode: "original" },
+            "Reset to original SharePoint name."
+          );
+        }
       }
     });
 
@@ -2380,26 +2856,6 @@
     $("buPreviewBtn").addEventListener("click", runBuPreview);
     $("buSaveBtn").addEventListener("click", saveBuRecipe);
     $("buDeleteBtn").addEventListener("click", deleteBuRecipe);
-
-    $("buAddStickyNoteBtn").addEventListener("click", () => {
-      const current = _collectRecipeFromForm().sticky_notes || [];
-      const firstPageMatch = ($("buPagesInput").value || "").match(/\d+/);
-      const defaultPg = firstPageMatch ? Number(firstPageMatch[0]) : 1;
-      current.push({ page: defaultPg, corner: "top-right", text: "" });
-      _renderStickyNoteRows(current);
-      const inputs = document.querySelectorAll("#buStickyNotesList .bu-sn-text");
-      if (inputs.length > 0) inputs[inputs.length - 1].focus();
-    });
-
-    $("buStickyNotesList").addEventListener("click", (e) => {
-      if (e.target.classList.contains("bu-sn-remove")) {
-        const row = e.target.closest(".bu-sticky-row");
-        if (row) row.remove();
-        if (!document.querySelector("#buStickyNotesList .bu-sticky-row")) {
-          _renderStickyNoteRows([]);
-        }
-      }
-    });
 
     // Master Binder Recipe Editor Tab bindings
     $("binderCloseTabBtn").addEventListener("click", closeBinderTab);

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BU Portal</title>
-  <link rel="stylesheet" href="/css/uber.css?v=2.0">
+  <link rel="stylesheet" href="/css/uber.css?v=3.0">
 </head>
 <body>
   <header class="topbar">
@@ -31,28 +31,28 @@
 
     <!-- VIEW 1: FIRM-WIDE TRIAGE DASHBOARD -->
     <section id="rosterView">
-      <div class="kpi-grid hidden" id="kpiGrid">
-        <div class="kpi-card active" data-tier="ALL">
+      <div class="kpi-grid" id="kpiGrid">
+        <div class="kpi-card active" data-readiness="ALL">
           <div class="kpi-label">Total Clients</div>
           <div class="kpi-value" id="kpiTotal">—</div>
         </div>
-        <div class="kpi-card" data-tier="Ready">
+        <div class="kpi-card" data-readiness="Incomplete">
+          <div class="kpi-label">Incomplete</div>
+          <div class="kpi-value" id="kpiIncomplete" style="color:#991b1b;">—</div>
+        </div>
+        <div class="kpi-card" data-readiness="Ready_For_Prep">
           <div class="kpi-label">Ready for Prep</div>
-          <div class="kpi-value" id="kpiReady" style="color:#166534;">—</div>
+          <div class="kpi-value" id="kpiReadyForPrep" style="color:#166534;">—</div>
         </div>
-        <div class="kpi-card" data-tier="Prep_Startable">
-          <div class="kpi-label">Prep Startable</div>
-          <div class="kpi-value" id="kpiStartable" style="color:#92400e;">—</div>
+        <div class="kpi-card" data-readiness="In_Progress">
+          <div class="kpi-label">In Progress</div>
+          <div class="kpi-value" id="kpiInProgress" style="color:#92400e;">—</div>
         </div>
-        <div class="kpi-card" data-tier="Blocked">
-          <div class="kpi-label">Blocked</div>
-          <div class="kpi-value" id="kpiBlocked" style="color:#991b1b;">—</div>
+        <div class="kpi-card" data-readiness="Done">
+          <div class="kpi-label">Done</div>
+          <div class="kpi-value" id="kpiDone" style="color:#1e40af;">—</div>
         </div>
-        <div class="kpi-card" data-tier="Not_Scanned">
-          <div class="kpi-label">Not Scanned</div>
-          <div class="kpi-value" id="kpiNotScanned" style="color:#475569;">—</div>
-        </div>
-        <div class="kpi-card" data-tier="Filed_Archived">
+        <div class="kpi-card" data-readiness="Filed_Archived">
           <div class="kpi-label">Filed &amp; Archived</div>
           <div class="kpi-value" id="kpiArchived" style="color:#3730a3;">—</div>
         </div>
@@ -62,12 +62,12 @@
         <div class="toolbar">
           <div class="toolbar-left">
             <input id="searchInput" type="text" placeholder="Filter by client name, QBO ID, or preparer..." size="30">
-            <select id="stageFilter">
-              <option value="ALL">All Workflow Stages</option>
-              <option value="Intake">Intake</option>
-              <option value="Ready_For_Prep">Ready For Prep</option>
-              <option value="In_Prep">In Prep</option>
-              <option value="Review">Review</option>
+            <select id="readinessFilter">
+              <option value="ALL">All Readiness Statuses</option>
+              <option value="Incomplete">Incomplete</option>
+              <option value="Ready_For_Prep">Ready for Prep</option>
+              <option value="In_Progress">In Progress</option>
+              <option value="Done">Done</option>
               <option value="Filed_Archived">Filed &amp; Archived</option>
             </select>
             <label style="font-size:12px;color:#475569;">
@@ -94,23 +94,24 @@
           </div>
         </div>
 
-        <table class="data-table" id="rosterTable">
-          <thead>
-            <tr>
-              <th class="sortable" data-sort="client_name">Client Name <span class="sort-indicator"></span></th>
-              <th class="sortable" data-sort="qbo_id">QBO # <span class="sort-indicator"></span></th>
-              <th class="sortable" data-sort="readiness">Readiness <span class="sort-indicator"></span></th>
-              <th class="sortable" data-sort="checklist">Checklist <span class="sort-indicator"></span></th>
-              <th class="sortable" data-sort="extras">Extras <span class="sort-indicator"></span></th>
-              <th class="sortable" data-sort="stage">Stage <span class="sort-indicator"></span></th>
-              <th class="sortable" data-sort="preparer">Preparer <span class="sort-indicator"></span></th>
-              <th class="sortable" data-sort="last_scanned">Last Upload / Scan <span class="sort-indicator"></span></th>
-            </tr>
-          </thead>
-          <tbody id="rosterTableBody">
-            <tr><td colspan="8" class="muted">Loading client roster...</td></tr>
-          </tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="data-table" id="rosterTable">
+            <thead>
+              <tr>
+                <th class="sortable col-fill" data-sort="client_name">Client Name <span class="sort-indicator"></span></th>
+                <th class="sortable col-hidden" data-sort="qbo_id">QBO # <span class="sort-indicator"></span></th>
+                <th class="sortable col-medium" data-sort="readiness">Readiness <span class="sort-indicator"></span></th>
+                <th class="sortable col-narrow" data-sort="checklist">Checklist <span class="sort-indicator"></span></th>
+                <th class="sortable col-narrow" data-sort="extras">Extras <span class="sort-indicator"></span></th>
+                <th class="sortable col-medium" data-sort="preparer">Preparer <span class="sort-indicator"></span></th>
+                <th class="sortable col-medium" data-sort="last_scanned">Last Upload / Scan <span class="sort-indicator"></span></th>
+              </tr>
+            </thead>
+            <tbody id="rosterTableBody">
+              <tr><td colspan="7" class="muted">Loading client roster...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -132,6 +133,15 @@
               Assign &#9662;
             </button>
             <div id="assignPopover" class="assign-popover hidden" role="dialog" aria-label="Workflow assignment">
+              <label class="assign-field">
+                <span>Readiness</span>
+                <select id="clientReadinessSelect">
+                  <option value="Incomplete">Incomplete</option>
+                  <option value="Ready_For_Prep">Ready for Prep</option>
+                  <option value="In_Progress">In Progress</option>
+                  <option value="Done">Done</option>
+                </select>
+              </label>
               <label class="assign-field">
                 <span>Stage</span>
                 <select id="clientStageSelect">
@@ -163,39 +173,53 @@
       <div class="card" style="margin-bottom:18px;">
         <h3 style="margin-top:0;">Executive Reconciliation Summary</h3>
         <p id="clientExecSummary" style="margin-bottom:0;"></p>
+        <div id="clientFinancialRollup" class="rollup-strip hidden"></div>
       </div>
 
       <div class="card">
         <div class="toolbar">
           <h3 style="margin:0;">Workpaper Documents (<span id="workpaperCountLabel">0</span>)</h3>
           <div class="toolbar-right no-print">
-            <input id="workpaperSearchInput" type="text" placeholder="Filter form, file, #, or note..." size="26">
+            <div id="bulkDispositionBar" class="bulk-disposition-bar hidden">
+              <span id="bulkSelectedCount" class="muted" style="font-size:12px;">0 selected</span>
+              <select id="bulkTaDispositionSelect" aria-label="Bulk TA disposition">
+                <option value="Include">Include</option>
+                <option value="Review">Review</option>
+                <option value="Exclude">Exclude</option>
+              </select>
+              <button id="applyBulkDispositionBtn" class="btn btn-sm btn-primary" type="button">Apply</button>
+            </div>
+            <input id="workpaperSearchInput" type="text" placeholder="Filter form, class, file, #, or note..." size="28">
             <select id="taDispositionFilter">
               <option value="ALL">All TA Dispositions</option>
-              <option value="Assess">Assess</option>
-              <option value="Keep">Keep</option>
-              <option value="Skip">Skip</option>
+              <option value="Include">Include</option>
+              <option value="Review">Review</option>
+              <option value="Exclude">Exclude</option>
             </select>
             <label style="font-size:12px;color:#475569;">
-              <input id="hideIgnoredCheckbox" type="checkbox"> Hide Ignored
+              <input id="hideIgnoredCheckbox" type="checkbox"> Hide Excluded
             </label>
           </div>
         </div>
-        <table class="data-table" id="workpaperTable">
-          <thead>
-            <tr>
-              <th class="sortable" data-wp-sort="checklist_num" title="Checklist # (manual on extras)" style="width:64px;text-align:center;white-space:nowrap;">#</th>
-              <th class="sortable" data-wp-sort="form_category" style="width:140px;">Form/Category <span class="sort-indicator"></span></th>
-              <th class="sortable" data-wp-sort="source_file">Source File <span class="sort-indicator"></span></th>
-              <th class="sortable" data-wp-sort="ai_disposition" style="width:130px;">AI Disposition <span class="sort-indicator"></span></th>
-              <th class="sortable" data-wp-sort="ai_note">AI Note <span class="sort-indicator"></span></th>
-              <th class="sortable" data-wp-sort="ta_disposition" style="width:155px;">TA Disposition <span class="sort-indicator"></span></th>
-              <th style="width:220px;">TA Note</th>
-              <th class="sortable" data-wp-sort="bu_recipe" style="width:155px;">BU Recipe <span class="sort-indicator"></span></th>
-            </tr>
-          </thead>
-          <tbody id="workpaperTableBody"></tbody>
-        </table>
+
+        <div class="table-scroll">
+          <table class="data-table data-table--locked" id="workpaperTable">
+            <thead>
+              <tr>
+                <th class="wp-select-col no-print col-check"><input id="selectAllWorkpaperCb" type="checkbox" title="Select visible rows"></th>
+                <th class="sortable col-tight" data-wp-sort="checklist_num" title="Checklist # (manual on extras)">Chk # <span class="sort-indicator"></span></th>
+                <th class="sortable col-medium" data-wp-sort="form_category">Taxonomy <span class="sort-indicator"></span></th>
+                <th class="sortable col-fill" data-wp-sort="source_file">Source File <span class="sort-indicator"></span></th>
+                <th class="sortable col-narrow" data-wp-sort="ai_classification">AI Disposition<span class="sort-indicator"></span></th>
+                <th class="sortable col-medium" data-wp-sort="ai_note">AI Note <span class="sort-indicator"></span></th>
+                <th class="sortable col-narrow" data-wp-sort="ta_classification">TA Disposition<span class="sort-indicator"></span></th>
+                <th class="col-wide">TA Note</th>
+                <th class="sortable col-narrow" data-wp-sort="bu_recipe">BU Recipe <span class="sort-indicator"></span></th>
+              </tr>
+            </thead>
+            <tbody id="workpaperTableBody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
   </main>
@@ -223,7 +247,6 @@
           </div>
           <span id="buPageCountBadge" class="muted" style="font-size:12px;">Loading document...</span>
         </div>
-        <div id="buStickyWarningBanner" class="banner-pending hidden" style="margin:8px 10px 0 10px;padding:6px 10px;font-size:12px;"></div>
         <div class="bu-iframe-wrap">
           <iframe id="buPdfIframe" title="BU Document Viewer"></iframe>
         </div>
@@ -231,6 +254,37 @@
 
       <!-- RIGHT PANE: SIMPLIFIED RECIPE CONTROLS -->
       <div class="bu-controls-pane">
+        <div class="bu-section">
+          <div class="bu-section-title">Classification &amp; Binder Placement</div>
+          <div class="bu-field-grid">
+            <label class="bu-field" style="flex:1;">
+              <span>TA Classification</span>
+              <select id="buTaDispositionSelect">
+                <option value="Include">Include</option>
+                <option value="Review">Review</option>
+                <option value="Exclude">Exclude</option>
+              </select>
+            </label>
+            <label class="bu-field" style="flex:1.4;">
+              <span>Taxonomy</span>
+              <select id="buTaxonomySelect">
+                <option value="">— Unset —</option>
+                <option value="A">A — Tax Organizer</option>
+                <option value="AA">AA — W-2</option>
+                <option value="B">B — 1099-INT</option>
+                <option value="C">C — 1099-DIV</option>
+                <option value="D">D — 1099-R, Pension &amp; IRA</option>
+                <option value="E">E — SSA, Alimony &amp; Misc Income</option>
+                <option value="F">F — Schedule C</option>
+                <option value="G">G — Schedule D &amp; 1099-B</option>
+                <option value="H">H — Schedule E &amp; K-1</option>
+                <option value="I">I — Schedule A</option>
+                <option value="K">K — Other / Exclude</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
         <div class="bu-section">
           <div class="bu-section-title">Binder Inclusion &amp; Bookmark</div>
           <label class="bu-check-row" title="Unchecking keeps this recipe saved without including the document in _TA_BU_Detail.pdf.">
@@ -253,18 +307,17 @@
         </div>
 
         <div class="bu-section">
-          <div class="bu-section-title">BU Binder Note</div>
+          <div class="bu-section-title">Workpaper &amp; Documentation Notes</div>
           <label class="bu-field">
-            <textarea id="buBannerNoteInput" rows="2" maxlength="2000" placeholder="Enter text to include in top banner..."></textarea>
+            <textarea id="buBannerNoteInput" rows="2" maxlength="2000" placeholder="Document-level note (rendered at top of BU page in bold red)..."></textarea>
           </label>
         </div>
 
         <div class="bu-section">
-          <div class="toolbar" style="margin-bottom:6px;">
-            <span class="bu-section-title" style="margin:0;">Per-Page Sticky Notes</span>
-            <button id="buAddStickyNoteBtn" class="btn btn-sm" type="button">+ Add Note</button>
-          </div>
-          <div id="buStickyNotesList" class="bu-sticky-list"></div>
+          <div class="bu-section-title">Reviewer Notes (TOC)</div>
+          <label class="bu-field">
+            <textarea id="buReviewerNoteInput" rows="2" maxlength="2000" placeholder="Note for the Reviewer at the top of the TOC..."></textarea>
+          </label>
         </div>
 
         <div id="buViewError" class="banner-error hidden" style="margin-top:4px;"></div>
@@ -315,7 +368,7 @@
 
         <div class="bu-section">
           <div class="toolbar" style="margin-bottom:6px;">
-            <span class="bu-section-title" style="margin:0;">Binder / TOC Note</span>
+            <span class="bu-section-title" style="margin:0;">Reviewer Notes (TOC)</span>
             <button id="openClientLogBtn" class="btn btn-sm" type="button">Insert from Client Log</button>
           </div>
           <label class="bu-field">
@@ -335,6 +388,6 @@
   </section>
 
   <div id="toast" class="toast"></div>
-  <script src="/js/uber.js?v=2.0"></script>
+  <script src="/js/uber.js?v=3.0"></script>
 </body>
 </html>

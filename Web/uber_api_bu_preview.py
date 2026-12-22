@@ -11,7 +11,7 @@ Request JSON Body:
     "rel_path": "2026/W2_DHS.pdf",
     "sp_unique_id": "...",                     // optional rename fallback
     "sha256": "...",                           // optional cache/rename fallback
-    "actor": "JAD",                            // optional preparer initials for banner/sticky notes
+    "actor": "JAD",                            // optional preparer initials for banner
     "checklist_label": "...",                  // optional override; falls back to reconciliation_json
     "mined_nuggets": [...],                    // optional override; falls back to reconciliation_json
     "recipe": { ... }                          // V1 recipe_json object
@@ -23,7 +23,7 @@ Behavior:
   3. Hydrates `checklist_label` and `mined_nuggets` from `client_reconciliations` if not supplied.
   4. Executes `normalize_to_pdf()` + `apply_recipe()` in memory via PyMuPDF.
   5. Streams raw `application/pdf` bytes inline with `X-BU-Output-Pages`,
-     `X-BU-Source-Pages`, `X-BU-Resolved-Path`, and `X-BU-Sticky-Warnings` headers.
+     `X-BU-Source-Pages`, and `X-BU-Resolved-Path` headers.
 """
 
 import json
@@ -31,25 +31,25 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
+from uber_bu_engine import (
+    RecipeExecutionError,
+    apply_recipe,
+    normalize_recipe_dict,
+    normalize_to_pdf,
+    resolve_source_file_path,
+)
 from uber_core import (
     build_item_context_map_from_recon,
     connect_db,
     get_default_tax_year,
     get_engaged_client,
     is_valid_item_key,
+    normalize_sp_unique_id,
     read_cgi_json_body,
     sanitize_actor,
     send_error,
-)
-from uber_bu_engine import (
-    RecipeExecutionError,
-    apply_recipe,
-    normalize_recipe_dict,
-    normalize_to_pdf,
-    parse_page_selection,
-    resolve_source_file_path,
 )
 
 
@@ -74,7 +74,7 @@ def _hydrate_item_context(
     tax_year: str,
     item_key: str,
     rel_path: str,
-) -> Tuple[str, List[Dict[str, Any]]]:
+) -> tuple[str, List[Dict[str, Any]]]:
     """
     Looks up `checklist_label` and `mined_nuggets` from `client_reconciliations`
     for `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]').
@@ -113,7 +113,6 @@ def _send_preview_pdf(
     source_pages: int,
     output_pages: int,
     resolved_rel_path: str,
-    sticky_warning: str,
 ) -> None:
     safe_name = _safe_header_filename(filename)
     sys.stdout.flush()
@@ -126,10 +125,10 @@ def _send_preview_pdf(
         f"X-BU-Source-Pages: {source_pages}",
         f"X-BU-Output-Pages: {output_pages}",
         f"X-BU-Resolved-Path: {_safe_header_value(resolved_rel_path, 260)}",
+        "Cache-Control: no-store",
+        "",
+        "",
     ]
-    if sticky_warning:
-        headers.append(f"X-BU-Sticky-Warnings: {_safe_header_value(sticky_warning, 300)}")
-    headers.extend(["Cache-Control: no-store", "", ""])
     out.write("\r\n".join(headers).encode("utf-8"))
     out.write(pdf_bytes)
     out.flush()
@@ -158,7 +157,7 @@ def main() -> None:
     item_key = str(payload.get("item_key") or "").strip()
     if item_key and not is_valid_item_key(item_key):
         send_error(
-            "Invalid 'item_key' (must match 'slot:<index>' or 'extra:<rel_path>').",
+            "Invalid 'item_key' (must match 'slot:<index>' or 'extra:<rel_path>[#p<page>]').",
             status_code=400,
         )
         return
@@ -176,7 +175,7 @@ def main() -> None:
 
     tax_year = str(payload.get("tax_year") or get_default_tax_year()).strip()
     actor = sanitize_actor(payload.get("actor"))
-    hint_unique_id = str(payload.get("sp_unique_id") or "").strip() or None
+    hint_unique_id = normalize_sp_unique_id(payload.get("sp_unique_id"))
     hint_sha256 = str(payload.get("sha256") or "").strip() or None
 
     explicit_label = str(payload.get("checklist_label") or "").strip()
@@ -229,25 +228,6 @@ def main() -> None:
         norm_doc = normalize_to_pdf(abs_path, cache_key=cache_key)
         try:
             source_pages = len(norm_doc)
-            selected_pages = parse_page_selection(
-                recipe_cfg["pages"],
-                total_pages=source_pages,
-                include_page_1=recipe_cfg["include_page_1"],
-            )
-            selected_set = set(selected_pages)
-            unselected_note_pages = sorted(
-                {
-                    int(sn["page"])
-                    for sn in recipe_cfg["sticky_notes"]
-                    if int(sn["page"]) not in selected_set
-                }
-            )
-            sticky_warning = (
-                f"Sticky note(s) on unselected page(s) {', '.join(map(str, unselected_note_pages))} were omitted."
-                if unselected_note_pages
-                else ""
-            )
-
             exec_ctx = {
                 "client_name": client_name,
                 "tax_year": tax_year,
@@ -273,7 +253,6 @@ def main() -> None:
         source_pages=source_pages,
         output_pages=output_pages,
         resolved_rel_path=resolved_rp,
-        sticky_warning=sticky_warning,
     )
 
 
@@ -282,5 +261,3 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         send_error(f"Unhandled server error: {exc}", status_code=500)
-
-

@@ -25,6 +25,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+from uber_api_client import build_merged_client_payload
+from uber_bu_engine import compile_master_binder
 from uber_core import (
     build_durable_sp_url,
     build_item_context_map,
@@ -37,8 +39,6 @@ from uber_core import (
     send_json,
     utc_now_iso,
 )
-from uber_bu_engine import compile_master_binder
-from uber_api_client import build_merged_client_payload
 
 GRAPH_SIMPLE_UPLOAD_MAX_BYTES = 3_800_000
 
@@ -62,7 +62,7 @@ def _render_file_links_html(files: List[dict], is_superseded: bool = False) -> s
         return '<span class="muted">—</span>'
     parts = []
     for f in files:
-        rp = f.get("rel_path") or ""
+        rp = f.get("display_name") or f.get("rel_path") or ""
         pg = f.get("page")
         url = f.get("sp_url")
         label = f"{rp} (p. {pg})" if pg else rp
@@ -77,11 +77,11 @@ def _render_file_links_html(files: List[dict], is_superseded: bool = False) -> s
 
 
 def _ta_disposition_badge(ann: dict) -> str:
-    ta_disp = ann.get("ta_disposition") or "Assess"
+    ta_disp = ann.get("ta_disposition") or "Review"
     badge_map = {
-        "Keep": "badge-ready",
-        "Skip": "badge-muted",
-        "Assess": "badge-startable",
+        "Include": "badge-ready",
+        "Exclude": "badge-muted",
+        "Review": "badge-startable",
     }
     cls = badge_map.get(ta_disp, "badge-muted")
     return f'<span class="badge {cls}">{html.escape(ta_disp)}</span>'
@@ -135,6 +135,7 @@ def render_archival_workpaper_html(
             "Partial": "badge-startable",
             "Ignore": "badge-muted",
         }.get(eff_status, "badge-blocked")
+        doc_cls = s.get("effective_doc_class") or s.get("doc_class") or s.get("expected_doc_type") or ""
 
         note_parts = []
         if s.get("notes"):
@@ -154,7 +155,7 @@ def render_archival_workpaper_html(
             f"""
             <tr>
               <td>{int(s["slot_index"]) + 1}</td>
-              <td><span class="doc-type-tag">{_esc(s.get("expected_doc_type"))}</span></td>
+              <td><span class="doc-type-tag">{_esc(doc_cls)}</span></td>
               <td>
                 <div class="slot-text">{_esc(s.get("checklist_text"))}</div>
                 {_render_nuggets_html(s.get("mined_nuggets") or [])}
@@ -177,12 +178,13 @@ def render_archival_workpaper_html(
             else '<span class="muted">—</span>'
         )
         url = ex.get("sp_url")
-        fp = ex.get("file_path") or ""
+        fp = ex.get("display_name") or ex.get("file_path") or ""
         link_html = (
             f'<a class="doc-link" href="{_esc(url)}" target="_blank" rel="noopener">{_esc(fp)}</a>'
             if url
             else _esc(fp)
         )
+        doc_cls = ex.get("effective_doc_class") or ex.get("doc_class") or ex.get("preparer_bucket") or ""
         ta_badge = _ta_disposition_badge(ann)
         flag_html = (
             f' <span class="badge badge-blocked">{_esc(ex["flag"])}</span>'
@@ -198,7 +200,7 @@ def render_archival_workpaper_html(
             f"""
             <tr>
               <td>{num_html}</td>
-              <td><span class="doc-type-tag">{_esc(ex.get("preparer_bucket"))}</span>{flag_html}</td>
+              <td><span class="doc-type-tag">{_esc(doc_cls)}</span>{flag_html}</td>
               <td>{link_html}</td>
               <td>
                 <div>{_esc(ex.get("detected_summary"))}</div>
@@ -247,7 +249,7 @@ body {{ background: #ffffff; padding: 24px; }}
       <thead>
         <tr>
           <th>#</th>
-          <th>Form</th>
+          <th>Class</th>
           <th>Checklist Requirement &amp; Extracted Nuggets</th>
           <th>Final Status</th>
           <th>Matched Source Document(s)</th>
@@ -267,7 +269,7 @@ body {{ background: #ffffff; padding: 24px; }}
       <thead>
         <tr>
           <th>#</th>
-          <th>Category</th>
+          <th>Class</th>
           <th>SharePoint File</th>
           <th>Summary, Nuggets &amp; TA Notes</th>
           <th>TA Disposition</th>

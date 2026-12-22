@@ -8,7 +8,8 @@ Requires an active row in `engaged_clients` for (qbo_id, tax_year) and merges:
   2. Latest AI reconciliation JSON (`client_reconciliations`, if scanned)
   3. Immutable SharePoint `listItemUniqueId` URLs (`file_extractions` + `build_smart_sp_url`)
   4. Human workflow flags (`client_workflow`)
-  5. TA dispositions, TA notes, BU inclusion flags, and manual checklist #s (`preparer_annotations`)
+  5. TA dispositions, TA notes, doc_class overrides, BU inclusion flags,
+     and manual checklist #s (`preparer_annotations`)
   6. Declarative Backup Detail (BU) recipes & freshness status (`bu_recipes`, `bu_binder_recipes`)
 """
 
@@ -29,6 +30,7 @@ from uber_core import (
     get_default_tax_year,
     get_engaged_client,
     get_file_aliases_map,
+    normalize_doc_class,
     normalize_extra_page,
     normalize_http_url,
     normalize_sp_unique_id,
@@ -56,6 +58,7 @@ ROLLUP_LABEL_MAP = {
 _CURRENCY_RE = re.compile(
     r"^\(?-?\$?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\)?$"
 )
+_FINANCIAL_DOC_CLASSES = {"A", "AA", "B", "C", "D", "E", "F"}
 
 
 def _ta_to_effective_status(
@@ -63,11 +66,48 @@ def _ta_to_effective_status(
     ai_status: str,
     has_files: bool = True,
 ) -> str:
-    if ta_disposition == "Keep":
+    if ta_disposition == "Include":
         return "Matched" if has_files else ai_status
-    if ta_disposition == "Skip":
+    if ta_disposition == "Exclude":
         return "Ignore"
     return ai_status
+
+
+def _is_valid_filename(name: str) -> bool:
+    clean = (name or "").strip()
+    return bool(clean) and "/" not in clean and "\\" not in clean and clean not in (".", "..")
+
+
+def _resolve_file_alias(
+    alias_entry: Optional[Dict[str, Optional[str]]],
+    rel_path: str,
+    suggested_filename: Optional[str],
+) -> Tuple[str, Optional[str], str]:
+    """
+    Resolves (alias_mode, manual_display_name, resolved_display_name) from explicit
+    server-authoritative alias state and the SharePoint file path.
+    """
+    mode = (alias_entry or {}).get("alias_mode") or "auto_ai"
+    raw_manual = (alias_entry or {}).get("display_name") or ""
+    manual_name = raw_manual.strip() or None
+    base_name = (rel_path or "").split("/")[-1].strip()
+
+    if mode == "manual" and manual_name and _is_valid_filename(manual_name):
+        return "manual", manual_name, manual_name
+
+    if mode == "original":
+        return "original", None, base_name
+
+    suggestion = (suggested_filename or "").strip()
+    can_use_ai = (
+        bool(rel_path)
+        and " -> " not in rel_path
+        and _is_valid_filename(suggestion)
+        and suggestion.lower() != base_name.lower()
+    )
+    resolved = suggestion if can_use_ai else base_name
+    return "auto_ai", None, resolved
+
 
 def _parse_dollar_amount(raw_val: str) -> Optional[float]:
     if not raw_val:
@@ -104,13 +144,11 @@ def _compute_financial_rollup(merged_slots: List[dict], merged_extras: List[dict
 
     for ex in merged_extras:
         ann = ex.get("annotation") or {}
-        ta_disp = ann.get("ta_disposition") or "Assess"
-        if ta_disp == "Skip":
+        ta_disp = ann.get("ta_disposition") or "Review"
+        if ta_disp == "Exclude":
             continue
-        if ta_disp == "Keep" or (ex.get("preparer_bucket") or "") in {
-            "Tax_Supporting",
-            "Medical_Itemized",
-        }:
+        eff_class = ex.get("effective_doc_class") or ex.get("doc_class") or ""
+        if ta_disp == "Include" or eff_class in _FINANCIAL_DOC_CLASSES:
             _accumulate(ex.get("mined_nuggets") or [])
 
     ordered_keys = [
@@ -138,12 +176,7 @@ def build_smart_sp_url(
 ) -> Optional[str]:
     """
     Constructs a reliable SharePoint browser URL for both physical files and virtual
-    `.msg -> attachment` paths:
-      - Physical PDFs use durable WOPI `sourcedoc={GUID}#page=N`.
-      - Non-PDF Office/media files use durable WOPI `sourcedoc={GUID}` (without `#page=`).
-      - `.msg` containers (and items lacking a `unique_id`) use SharePoint's native
-        `AllItems.aspx?id=...&parent=...` viewer without `#page=`, preventing SharePoint's
-        folder redirect router from mangling `#page=N` into `2025#page`.
+    `.msg -> attachment` paths.
     """
     raw_path = (rel_path or "").strip()
     container_path = raw_path.split(" -> ", 1)[0].strip().lstrip("/")
@@ -152,7 +185,6 @@ def build_smart_sp_url(
     is_msg = lower_container.endswith(".msg")
     is_pdf = lower_container.endswith(".pdf")
 
-    # 1. Standard non-.msg files with a SharePoint listItemUniqueId
     if unique_id and not is_msg:
         ext = posixpath.splitext(lower_container)[1]
         edit_exts = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
@@ -160,17 +192,17 @@ def build_smart_sp_url(
         safe_page = page if is_pdf else None
         return build_durable_sp_url(unique_id, page=safe_page, action=sp_action)
 
-    # 2. `.msg` containers (or fallback when unique_id is absent):
-    #    Open directly in SharePoint's native library/email previewer via AllItems.aspx
     if not sp_folder or not container_path:
         return build_durable_sp_url(unique_id, page=None) if unique_id else None
 
     site_url = os.environ.get("SP_SITE_URL", "").rstrip("/")
-    lib_name = "Shared Documents"
-
     parsed = urlparse(site_url)
+    if not parsed.scheme or not parsed.netloc:
+        return build_durable_sp_url(unique_id, page=None) if unique_id else None
+
+    lib_name = "Shared Documents"
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    site_path = parsed.path.rstrip("/")  # e.g. "/sites/Company"
+    site_path = parsed.path.rstrip("/")
 
     clean_folder = sp_folder.strip("/")
     lib_root = f"{site_path}/{lib_name}"
@@ -271,9 +303,8 @@ def build_merged_client_payload(
     conn: Optional[sqlite3.Connection] = None,
 ) -> Optional[dict]:
     """
-    Reusable builder shared by both `uber_api_client.py` (live JSON API)
+    Reusable builder shared by `uber_api_client.py` (live JSON API)
     and `uber_api_archive.py` (static HTML workpaper export).
-    Returns None if (qbo_id, tax_year) is not present in `engaged_clients`.
     """
     owns_conn = conn is None
     db = conn if conn is not None else connect_db()
@@ -328,7 +359,7 @@ def build_merged_client_payload(
 
         ann_rows = db.execute(
             """
-            SELECT item_key, ta_disposition, ta_note, bu_included,
+            SELECT item_key, ta_disposition, ta_note, doc_class, bu_included,
                    manual_checklist_num, updated_by, updated_at
             FROM preparer_annotations
             WHERE qbo_id = ? AND tax_year = ?
@@ -365,7 +396,6 @@ def build_merged_client_payload(
         recipe_rows, sha_by_path
     )
 
-    # Engaged client exists in pipeline, awaiting initial daemon scan
     if not recon_row:
         return {
             "ok": True,
@@ -409,8 +439,9 @@ def build_merged_client_payload(
     }
     ann_by_key: Dict[str, dict] = {
         row["item_key"]: {
-            "ta_disposition": row["ta_disposition"] or "Assess",
+            "ta_disposition": row["ta_disposition"] or "Review",
             "ta_note": row["ta_note"] or "",
+            "doc_class": normalize_doc_class(row["doc_class"]),
             "bu_included": bool(row["bu_included"]),
             "manual_checklist_num": row["manual_checklist_num"],
             "updated_by": row["updated_by"],
@@ -420,29 +451,41 @@ def build_merged_client_payload(
     }
 
     default_ann = {
-        "ta_disposition": "Assess",
+        "ta_disposition": "Review",
         "ta_note": "",
+        "doc_class": None,
         "bu_included": False,
         "manual_checklist_num": None,
         "updated_by": None,
         "updated_at": None,
     }
 
-    recon = json.loads(recon_row["reconciliation_json"])
+    try:
+        recon = json.loads(recon_row["reconciliation_json"] or "{}")
+    except Exception:
+        recon = {}
+    if not isinstance(recon, dict):
+        recon = {}
+
     checklist_source = str(recon.get("checklist_source") or "").strip().lower()
-    default_origin = checklist_source
     merged_slots = []
 
     for slot in recon.get("checklist_results") or []:
         idx = int(slot["slot_index"])
         ann_key = f"slot:{idx}"
         ann = ann_by_key.get(ann_key, dict(default_ann))
-        ai_status = slot["status"]
+        ai_status = slot.get("status") or "Missing"
         has_files = bool(slot.get("matched_files"))
         effective_status = _ta_to_effective_status(
             ann["ta_disposition"],
             ai_status,
             has_files=has_files,
+        )
+        slot_suggested = slot.get("suggested_filename")
+        doc_class = normalize_doc_class(slot.get("doc_class"))
+        effective_doc_class = ann["doc_class"] or doc_class
+        blocker_severity = slot.get("blocker_severity") or (
+            "hard" if (effective_doc_class in {"A", "AA", "B", "C"}) else "soft"
         )
 
         enriched_matched = []
@@ -457,12 +500,19 @@ def build_merged_client_payload(
             )
             file_sha = sha_by_path.get(rp) or sha_by_path.get(container_rp) or ""
             bu_rec = bu_by_key_path.get((ann_key, rp))
+            alias_entry = alias_by_uid.get(normalize_sp_unique_id(uid))
+            alias_mode, manual_name, resolved_name = _resolve_file_alias(
+                alias_entry, rp, slot_suggested
+            )
             enriched_matched.append(
                 {
                     "rel_path": rp,
                     "page": pg,
                     "sp_unique_id": uid,
-                    "display_name": alias_by_uid.get(normalize_sp_unique_id(uid)),
+                    "alias_mode": alias_mode,
+                    "manual_display_name": manual_name,
+                    "display_name": resolved_name,
+                    "suggested_filename": slot_suggested,
                     "sha256": file_sha,
                     "sp_url": build_smart_sp_url(sp_folder, rp, uid, page=pg),
                     "bu_recipe": bu_rec,
@@ -478,11 +528,17 @@ def build_merged_client_payload(
                 or uid_by_path.get(rp)
                 or uid_by_path.get(container_rp)
             )
+            alias_entry = alias_by_uid.get(normalize_sp_unique_id(uid))
+            alias_mode, manual_name, resolved_name = _resolve_file_alias(
+                alias_entry, rp, None
+            )
             enriched_superseded.append(
                 {
                     "rel_path": rp,
                     "sp_unique_id": uid,
-                    "display_name": alias_by_uid.get(normalize_sp_unique_id(uid)),
+                    "alias_mode": alias_mode,
+                    "manual_display_name": manual_name,
+                    "display_name": resolved_name,
                     "sp_url": build_smart_sp_url(sp_folder, rp, uid),
                 }
             )
@@ -490,7 +546,9 @@ def build_merged_client_payload(
         merged_slots.append(
             {
                 "slot_index": idx,
-                "expected_doc_type": slot["expected_doc_type"],
+                "doc_class": doc_class,
+                "effective_doc_class": effective_doc_class,
+                "expected_doc_type": slot.get("expected_doc_type") or effective_doc_class or "K",
                 "checklist_text": slot.get("checklist_text") or "",
                 "ai_status": ai_status,
                 "ai_disposition": (
@@ -501,11 +559,11 @@ def build_merged_client_payload(
                     else "Ignore"
                 ),
                 "effective_status": effective_status,
-                "blocker_severity": slot["blocker_severity"],
-                "origin": default_origin,
+                "blocker_severity": blocker_severity,
+                "origin": checklist_source,
                 "matched_files": enriched_matched,
                 "superseded_files": enriched_superseded,
-                "suggested_filename": slot.get("suggested_filename"),
+                "suggested_filename": slot_suggested,
                 "mined_nuggets": slot.get("mined_nuggets") or [],
                 "notes": slot.get("notes") or "",
                 "annotation": ann,
@@ -527,23 +585,34 @@ def build_merged_client_payload(
         ann = ann_by_key.get(ann_key, dict(default_ann))
         sp_url = build_smart_sp_url(sp_folder, fp, uid, page=ex_page)
         bu_rec = bu_by_key_path.get((ann_key, fp))
-        bucket = ex["preparer_bucket"]
+        doc_class = normalize_doc_class(ex.get("doc_class"))
+        effective_doc_class = ann["doc_class"] or doc_class
+        flag = ex.get("flag")
+        suggested = ex.get("suggested_filename") or fp
+        alias_entry = alias_by_uid.get(normalize_sp_unique_id(uid))
+        alias_mode, manual_name, resolved_name = _resolve_file_alias(
+            alias_entry, fp, suggested
+        )
 
         merged_extras.append(
             {
                 "file_path": fp,
                 "page": ex_page,
-                "preparer_bucket": bucket,
+                "doc_class": doc_class,
+                "effective_doc_class": effective_doc_class,
+                "preparer_bucket": effective_doc_class or "Other",
                 "ai_disposition": (
                     "Ignore"
-                    if (ex.get("flag") in {"Duplicate", "Wrong_Tax_Year"} or bucket == "Ignore_Admin")
+                    if flag in {"Duplicate", "Wrong_Tax_Year"}
                     else "Include"
                 ),
                 "detected_summary": ex.get("detected_summary") or "",
-                "suggested_filename": ex.get("suggested_filename") or fp,
-                "flag": ex.get("flag"),
+                "suggested_filename": suggested,
+                "flag": flag,
                 "sp_unique_id": uid,
-                "display_name": alias_by_uid.get(normalize_sp_unique_id(uid)),
+                "alias_mode": alias_mode,
+                "manual_display_name": manual_name,
+                "display_name": resolved_name,
                 "sha256": file_sha,
                 "sp_url": sp_url,
                 "mined_nuggets": ex.get("mined_nuggets") or [],
@@ -552,7 +621,6 @@ def build_merged_client_payload(
             }
         )
 
-    # Re-evaluate readiness dynamically so TA disposition overrides reflect immediately
     effective_readiness, effective_blockers = evaluate_readiness(
         merged_slots,
         merged_extras,
