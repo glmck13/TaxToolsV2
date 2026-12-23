@@ -15,7 +15,7 @@ Pipeline:
        - select_pages + include_page_1
        - rotate (0, 90, 180, 270 — materialized cleanly onto upright geometry)
        - highlights (native yellow PDF text highlights for mined & extra terms)
-       - banner (non-overlapping top header strip with bold-red note)
+       - banner (non-overlapping top header strip with standalone red note box)
   4. Roll up multiple recipes into a master binder with a clickable Cover Sheet / TOC
      (keyed and ordered by metadata A-K Taxonomy) and full PDF outline bookmarks.
 """
@@ -712,6 +712,32 @@ def _apply_highlights(
                 annot.update()
 
 
+def _sanitize_pdf_ascii(val: str, preserve_newlines: bool = False) -> str:
+    """
+    Normalizes common typographic characters to ASCII and replaces any remaining
+    non-ASCII characters so PyMuPDF Type1 base fonts (`helv`/`hebo`) never emit `?`.
+    """
+    text = str(val or "")
+    if preserve_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    replacements = {
+        "\u2014": "-",
+        "\u2013": "-",
+        "\u2212": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2026": "...",
+        "\u2022": "-",
+        "\u00a0": " ",
+    }
+    for src_ch, dst_ch in replacements.items():
+        text = text.replace(src_ch, dst_ch)
+    pattern = r"[^\n\x20-\x7E]" if preserve_newlines else r"[^\x20-\x7E]"
+    return re.sub(pattern, "?", text)
+
+
 def _estimate_wrapped_line_count(
     lines: List[str],
     max_width: float,
@@ -748,6 +774,44 @@ def _estimate_wrapped_line_count(
     return max(1, total_lines)
 
 
+def _draw_styled_box(
+    page: fitz.Page,
+    rect: fitz.Rect,
+    text: str,
+    *,
+    border_color: Tuple[float, float, float],
+    fill_color: Tuple[float, float, float],
+    text_color: Tuple[float, float, float],
+    fontname: str = "hebo",
+    border_width: float = 0.8,
+    accent_color: Optional[Tuple[float, float, float]] = None,
+) -> None:
+    shape = page.new_shape()
+    shape.draw_rect(rect)
+    shape.finish(color=border_color, fill=fill_color, width=border_width)
+    shape.commit()
+
+    if accent_color:
+        accent = page.new_shape()
+        accent.draw_rect(fitz.Rect(rect.x0, rect.y0, rect.x0 + 5.0, rect.y1))
+        accent.finish(color=accent_color, fill=accent_color, width=0)
+        accent.commit()
+
+    text_x0 = rect.x0 + (11.0 if accent_color else 8.0)
+    inner = fitz.Rect(text_x0, rect.y0 + 5.0, rect.x1 - 8.0, rect.y1 - 4.0)
+    for fs in (8.5, 7.8, 7.0, 6.2):
+        rc = page.insert_textbox(
+            inner,
+            text,
+            fontsize=fs,
+            fontname=fontname,
+            color=text_color,
+            align=fitz.TEXT_ALIGN_LEFT,
+        )
+        if rc >= 0:
+            break
+
+
 def _stamp_non_overlapping_banner(
     doc: fitz.Document,
     banner_cfg: Dict[str, Any],
@@ -755,8 +819,8 @@ def _stamp_non_overlapping_banner(
 ) -> None:
     """
     Expands the top of Page 0 upward by creating a taller page and placing the original
-    page content below a dedicated workpaper header strip—so the banner NEVER covers
-    payer names, EINs, or numbers at the top of a W-2/1099/K-1.
+    page content below a dedicated metadata box and an optional standalone Workpaper
+    Notes box—matching the TOC Reviewer Notes box style without covering the document.
     """
     if not banner_cfg.get("enabled", True) or len(doc) == 0:
         return
@@ -788,77 +852,68 @@ def _stamp_non_overlapping_banner(
             if nugget_str:
                 meta_lines.append(f"Extracted: {nugget_str}")
 
-    bu_note = str(banner_cfg.get("note") or "").strip()
-    note_line = f"Workpaper & Documentation Note: {bu_note}" if bu_note else ""
+    bu_note = _sanitize_pdf_ascii(str(banner_cfg.get("note") or "").strip(), preserve_newlines=True)
+    note_text = f"Workpaper & Documentation Note: {bu_note}" if bu_note else ""
 
     orig_page = doc[0]
     pw, ph = orig_page.rect.width, orig_page.rect.height
 
-    text_x0, text_x1 = 21.0, pw - 16.0
-    usable_w = max(180.0, text_x1 - text_x0)
-    meta_line_count = _estimate_wrapped_line_count(
-        meta_lines, max_width=usable_w, fontname="helv", fontsize=8.5
-    )
-    note_line_count = (
-        _estimate_wrapped_line_count(
-            [note_line], max_width=usable_w, fontname="hebo", fontsize=8.5
-        )
-        if note_line
-        else 0
-    )
+    outer_x0, outer_x1 = 10.0, pw - 10.0
+    meta_text_x0, text_x1 = 21.0, pw - 18.0
+    meta_usable_w = max(120.0, text_x1 - meta_text_x0)
 
-    total_lines = meta_line_count + note_line_count
-    banner_h = min(280.0, max(46.0, total_lines * 12.2 + 24.0))
-    meta_h = min(banner_h - 14.0, meta_line_count * 12.0 + 4.0) if note_line else (banner_h - 16.0)
+    meta_line_count = _estimate_wrapped_line_count(
+        meta_lines, max_width=meta_usable_w, fontname="helv", fontsize=8.5
+    )
+    meta_box_h = max(34.0, meta_line_count * 12.0 + 14.0)
+
+    note_usable_w = max(120.0, (outer_x1 - 8.0) - (outer_x0 + 8.0))
+    if note_text:
+        note_lines = note_text.splitlines() or [note_text]
+        note_line_count = _estimate_wrapped_line_count(
+            note_lines, max_width=note_usable_w, fontname="hebo", fontsize=8.5
+        )
+        note_box_h = min(180.0, max(28.0, note_line_count * 11.8 + 12.0))
+        gap_h = 6.0
+    else:
+        note_lines = []
+        note_box_h = 0.0
+        gap_h = 0.0
+
+    top_pad = 8.0
+    bottom_pad = 8.0
+    banner_h = top_pad + meta_box_h + gap_h + note_box_h + bottom_pad
 
     tmp_doc = fitz.open()
     try:
         new_page = tmp_doc.new_page(width=pw, height=ph + banner_h)
 
-        banner_rect = fitz.Rect(10.0, 8.0, pw - 10.0, banner_h - 4.0)
-        shape = new_page.new_shape()
-        shape.draw_rect(banner_rect)
-        shape.finish(
-            color=(0.12, 0.23, 0.37),
-            fill=(0.94, 0.96, 1.0),
-            width=1.0,
+        meta_box = fitz.Rect(outer_x0, top_pad, outer_x1, top_pad + meta_box_h)
+        _draw_styled_box(
+            new_page,
+            meta_box,
+            "\n".join(meta_lines),
+            border_color=(0.12, 0.23, 0.37),
+            fill_color=(0.94, 0.96, 1.0),
+            text_color=(0.06, 0.09, 0.16),
+            fontname="helv",
+            border_width=1.0,
+            accent_color=(0.15, 0.39, 0.92),
         )
-        shape.commit()
 
-        accent_rect = fitz.Rect(10.0, 8.0, 15.0, banner_h - 4.0)
-        accent = new_page.new_shape()
-        accent.draw_rect(accent_rect)
-        accent.finish(color=(0.15, 0.39, 0.92), fill=(0.15, 0.39, 0.92), width=0)
-        accent.commit()
-
-        meta_rect = fitz.Rect(text_x0, 12.0, text_x1, 12.0 + meta_h)
-        meta_text = "\n".join(meta_lines)
-        for fs in (8.5, 7.8, 7.0, 6.2):
-            rc = new_page.insert_textbox(
-                meta_rect,
-                meta_text,
-                fontsize=fs,
-                fontname="helv",
-                color=(0.06, 0.09, 0.16),
-                align=fitz.TEXT_ALIGN_LEFT,
+        if note_text:
+            note_y0 = top_pad + meta_box_h + gap_h
+            note_box = fitz.Rect(outer_x0, note_y0, outer_x1, note_y0 + note_box_h)
+            _draw_styled_box(
+                new_page,
+                note_box,
+                "\n".join(note_lines),
+                border_color=NOTE_RED_COLOR,
+                fill_color=(0.99, 0.95, 0.95),
+                text_color=NOTE_RED_COLOR,
+                fontname="hebo",
+                border_width=0.8,
             )
-            if rc >= 0:
-                break
-
-        if note_line:
-            note_y0 = 12.0 + meta_h + 2.0
-            note_rect = fitz.Rect(text_x0, note_y0, text_x1, banner_h - 6.0)
-            for fs in (8.5, 7.8, 7.0, 6.2):
-                rc = new_page.insert_textbox(
-                    note_rect,
-                    note_line,
-                    fontsize=fs,
-                    fontname="hebo",
-                    color=NOTE_RED_COLOR,
-                    align=fitz.TEXT_ALIGN_LEFT,
-                )
-                if rc >= 0:
-                    break
 
         target_rect = fitz.Rect(0.0, banner_h, pw, ph + banner_h)
         _safe_show_pdf_page(new_page, target_rect, doc, 0)
@@ -917,32 +972,6 @@ def execute_recipe_for_file(
 # =============================================================================
 # MASTER CONSOLIDATED BINDER COMPILER (COVER SHEET + TOC + OUTLINES)
 # =============================================================================
-def _sanitize_pdf_ascii(val: str, preserve_newlines: bool = False) -> str:
-    """
-    Normalizes common typographic characters to ASCII and replaces any remaining
-    non-ASCII characters so PyMuPDF Type1 base fonts (`helv`/`hebo`) never emit `?`.
-    """
-    text = str(val or "")
-    if preserve_newlines:
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-    replacements = {
-        "\u2014": "-",
-        "\u2013": "-",
-        "\u2212": "-",
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u201c": '"',
-        "\u201d": '"',
-        "\u2026": "...",
-        "\u2022": "-",
-        "\u00a0": " ",
-    }
-    for src_ch, dst_ch in replacements.items():
-        text = text.replace(src_ch, dst_ch)
-    pattern = r"[^\n\x20-\x7E]" if preserve_newlines else r"[^\x20-\x7E]"
-    return re.sub(pattern, "?", text)
-
-
 def _truncate_text(val: str, max_chars: int) -> str:
     clean = re.sub(r"\s+", " ", _sanitize_pdf_ascii(val)).strip()
     if len(clean) <= max_chars:

@@ -27,6 +27,7 @@ from uber_core import (
     VALID_LIFECYCLE_STAGES,
     VALID_READINESS_STATUSES,
     VALID_TA_DISPOSITIONS,
+    ai_tier_to_seed_status,
     connect_db,
     get_default_tax_year,
     get_engaged_client,
@@ -199,16 +200,29 @@ def main() -> None:
                 if "readiness_status" in wf_update:
                     raw_status = wf_update["readiness_status"]
                     if raw_status is None or str(raw_status).strip() == "":
+                        recon_row = conn.execute(
+                            """
+                            SELECT readiness_tier
+                            FROM client_reconciliations
+                            WHERE qbo_id = ? AND tax_year = ?
+                            """,
+                            (qbo_id, tax_year),
+                        ).fetchone()
+                        fallback_status = (
+                            ai_tier_to_seed_status(recon_row["readiness_tier"])
+                            if recon_row
+                            else "Incomplete"
+                        )
                         conn.execute(
                             """
                             UPDATE client_workflow
-                            SET readiness_status = NULL,
+                            SET readiness_status = ?,
                                 readiness_override_by = NULL,
                                 readiness_override_at = NULL,
                                 updated_at = ?
                             WHERE qbo_id = ? AND tax_year = ?
                             """,
-                            (now_iso, qbo_id, tax_year),
+                            (fallback_status, now_iso, qbo_id, tax_year),
                         )
                     else:
                         new_status = str(raw_status).strip()

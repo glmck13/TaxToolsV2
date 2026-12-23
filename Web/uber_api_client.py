@@ -316,6 +316,7 @@ def build_merged_client_payload(
         wf_row = db.execute(
             """
             SELECT
+                readiness_status, readiness_override_by, readiness_override_at,
                 lifecycle_stage, assigned_preparer, refresh_pending,
                 refresh_requested_by, refresh_requested_at,
                 pa_event_pending, pa_last_event_at, last_error,
@@ -407,6 +408,9 @@ def build_merged_client_payload(
             "not_scanned_yet": True,
             "workflow": {
                 "readiness_tier": "Not_Scanned",
+                "readiness_status": wf_row["readiness_status"],
+                "readiness_override_by": wf_row["readiness_override_by"],
+                "readiness_override_at": wf_row["readiness_override_at"],
                 "lifecycle_stage": wf_row["lifecycle_stage"],
                 "assigned_preparer": wf_row["assigned_preparer"],
                 "refresh_pending": bool(wf_row["refresh_pending"]),
@@ -649,6 +653,9 @@ def build_merged_client_payload(
         "not_scanned_yet": False,
         "workflow": {
             "readiness_tier": effective_readiness,
+            "readiness_status": wf_row["readiness_status"],
+            "readiness_override_by": wf_row["readiness_override_by"],
+            "readiness_override_at": wf_row["readiness_override_at"],
             "blocker_count": effective_blockers,
             "lifecycle_stage": wf_row["lifecycle_stage"],
             "assigned_preparer": wf_row["assigned_preparer"],
