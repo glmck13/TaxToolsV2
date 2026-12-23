@@ -853,7 +853,7 @@ def _stamp_non_overlapping_banner(
                 meta_lines.append(f"Extracted: {nugget_str}")
 
     bu_note = _sanitize_pdf_ascii(str(banner_cfg.get("note") or "").strip(), preserve_newlines=True)
-    note_text = f"Workpaper & Documentation Note: {bu_note}" if bu_note else ""
+    note_text = f"Workpaper & Documentation Note:\n{bu_note}" if bu_note else ""
 
     orig_page = doc[0]
     pw, ph = orig_page.rect.width, orig_page.rect.height
@@ -1110,7 +1110,7 @@ def _build_cover_toc_pdf(
 
     clean_note = _sanitize_pdf_ascii((binder_note or "").strip(), preserve_newlines=True)
     if clean_note:
-        note_text = f"Reviewer Notes: {clean_note}"
+        note_text = f"Reviewer Notes:\n{clean_note}"
         note_lines = _estimate_wrapped_line_count(
             note_text.splitlines() or [note_text],
             max_width=(pw - 2 * margin_x - 16.0),
