@@ -1234,35 +1234,35 @@ button.doc-type-tag.taxonomy-trigger:focus-visible {
 
 /* Roster row state tints & left accent stripes */
 #rosterTable tbody tr.roster-row-incomplete {
-  background-color: #fef2f2;
+  /* background-color: #fef2f2; */
 }
 #rosterTable tbody tr.roster-row-incomplete > td:first-child {
   box-shadow: inset 3px 0 0 #dc2626;
 }
 
 #rosterTable tbody tr.roster-row-ready {
-  background-color: #f0fdf4;
+  /* background-color: #f0fdf4; */
 }
 #rosterTable tbody tr.roster-row-ready > td:first-child {
   box-shadow: inset 3px 0 0 #16a34a;
 }
 
 #rosterTable tbody tr.roster-row-progress {
-  background-color: #eff6ff;
+  /* background-color: #eff6ff; */
 }
 #rosterTable tbody tr.roster-row-progress > td:first-child {
   box-shadow: inset 3px 0 0 #2563eb;
 }
 
 #rosterTable tbody tr.roster-row-done {
-  background-color: #f0fdfa;
+  /* background-color: #f0fdfa; */
 }
 #rosterTable tbody tr.roster-row-done > td:first-child {
   box-shadow: inset 3px 0 0 #0f766e;
 }
 
 #rosterTable tbody tr.roster-row-archived {
-  background-color: #eef2ff;
+  /* background-color: #eef2ff; */
 }
 #rosterTable tbody tr.roster-row-archived > td:first-child {
   box-shadow: inset 3px 0 0 #4f46e5;
@@ -1270,7 +1270,7 @@ button.doc-type-tag.taxonomy-trigger:focus-visible {
 
 /* Keep hover highlight visible over state tints */
 #rosterTable tbody tr.clickable-row:hover {
-  background-color: #f8faff;
+  background-color: #ffffff;
 }
 
 /* Optional: only applies if a roster readiness <select> uses this class */
