@@ -1473,12 +1473,17 @@ def compile_master_binder(
     warnings: List[str] = []
 
     try:
-        for idx, r in enumerate(ordered_rows, start=1):
+        for r in ordered_rows:
             item_key = r["item_key"]
             rel_path = r["rel_path"]
             preferred_name = r["preferred_name"]
             taxonomy = r["taxonomy"]
-            bookmark_title = r["bookmark_title"] or f"{idx}. {preferred_name or rel_path}"
+            tax_label = _format_taxonomy_label(taxonomy)
+            section_title = (
+                f"[{tax_label}] {preferred_name}".strip()
+                if tax_label != "-"
+                else preferred_name
+            )
             recipe_actor = (r["updated_by"] or archived_by or "").strip()
 
             slot_ctx = ctx_map.get(item_key) or {}
@@ -1486,7 +1491,7 @@ def compile_master_binder(
                 "client_name": client_name,
                 "tax_year": tax_year,
                 "actor": recipe_actor,
-                "checklist_label": slot_ctx.get("checklist_label") or bookmark_title,
+                "checklist_label": slot_ctx.get("checklist_label") or section_title,
                 "mined_nuggets": slot_ctx.get("mined_nuggets") or [],
             }
 
@@ -1519,7 +1524,7 @@ def compile_master_binder(
                     else preferred_name
                 )
                 entry_meta = {
-                    "title": bookmark_title,
+                    "title": section_title,
                     "taxonomy": taxonomy,
                     "rel_path": resolved_rp,
                     "preferred_name": resolved_pref,
@@ -1531,11 +1536,11 @@ def compile_master_binder(
             except Exception as exc:
                 if strict:
                     raise
-                msg = f"{bookmark_title} ({rel_path}): {exc}"
+                msg = f"{section_title} ({rel_path}): {exc}"
                 warnings.append(msg)
-                err_doc = _build_error_placeholder_pdf(bookmark_title, rel_path, str(exc))
+                err_doc = _build_error_placeholder_pdf(section_title, rel_path, str(exc))
                 entry_meta = {
-                    "title": f"[ERROR] {bookmark_title}",
+                    "title": f"[ERROR] {section_title}",
                     "taxonomy": taxonomy,
                     "rel_path": rel_path,
                     "preferred_name": preferred_name,
@@ -1598,10 +1603,7 @@ def compile_master_binder(
 
         outline_toc: List[List[Any]] = [[1, "Cover & Table of Contents", 1]]
         for meta in toc_entries:
-            tax_code = str(meta.get("taxonomy") or "-")
-            tax_label = _format_taxonomy_label(tax_code)
-            label = f"[{tax_label}] {meta['title']}" if tax_label != "-" else meta["title"]
-            outline_toc.append([1, label, int(meta["start_page"])])
+            outline_toc.append([1, meta["title"], int(meta["start_page"])])
         master.set_toc(outline_toc)
 
         pdf_bytes = master.tobytes(deflate=True)

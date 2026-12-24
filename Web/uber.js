@@ -33,6 +33,38 @@
     return desc && !code.toLowerCase().includes(desc.toLowerCase()) ? `${code}: ${desc}` : code;
   };
 
+  function buildClientItemMetaMap(clientData) {
+    const map = new Map();
+    for (const s of clientData?.checklist_slots || []) {
+      const ann = s.annotation || {};
+      const docClass = ann.doc_class || s.effective_doc_class || s.doc_class || "";
+      const itemKey = `slot:${s.slot_index}`;
+      for (const mf of s.matched_files || []) {
+        const rp = mf.rel_path || "";
+        const pref = mf.preferred_name || "";
+        const entry = { docClass, preferredName: pref };
+        map.set(`${itemKey}|||${rp}`, entry);
+        if (rp && !map.has(itemKey)) map.set(itemKey, entry);
+      }
+    }
+    for (const ex of clientData?.extra_uploads || []) {
+      const ann = ex.annotation || {};
+      const docClass = ann.doc_class || ex.effective_doc_class || ex.doc_class || "";
+      const rp = ex.file_path || "";
+      const itemKey = buildExtraItemKey(rp, ex.page);
+      const entry = { docClass, preferredName: ex.preferred_name || "" };
+      map.set(`${itemKey}|||${rp}`, entry);
+      if (rp && !map.has(itemKey)) map.set(itemKey, entry);
+    }
+    return map;
+  }
+
+  function formatTaxonomyPreferredTitle(docClass, preferredName) {
+    const tax = docClass ? formatTaxonomyLabel(docClass) : "";
+    if (tax && preferredName) return `[${tax}] ${preferredName}`;
+    return tax || preferredName || "";
+  }
+
   const state = {
     taxYear: "2026",
     actor: "",
@@ -1621,9 +1653,10 @@
           checklistLabel: docType
             ? `${docType}: ${s.checklist_text || ""}`
             : s.checklist_text || displayStem,
-          defaultBookmarkTitle: `${Number(s.slot_index) + 1}. ${
-            docType || "Doc"
-          } — ${displayStem}`,
+          defaultBookmarkTitle: formatTaxonomyPreferredTitle(
+            effectiveDocClass,
+            mf.preferred_name || ""
+          ),
           minedNuggets: s.mined_nuggets || [],
           existingRecipeRow: mf.bu_recipe || null,
           taDisposition: ann.ta_disposition || "Review",
@@ -1656,7 +1689,10 @@
           spUniqueId: ex.sp_unique_id || "",
           sha256: ex.sha256 || "",
           checklistLabel: ex.detected_summary || displayStem,
-          defaultBookmarkTitle: displayStem,
+          defaultBookmarkTitle: formatTaxonomyPreferredTitle(
+            effectiveDocClass,
+            ex.preferred_name || ""
+          ),
           minedNuggets: ex.mined_nuggets || [],
           existingRecipeRow: ex.bu_recipe || null,
           taDisposition: ann.ta_disposition || "Review",
@@ -2023,6 +2059,7 @@
   }
 
   function _reconcileBinderOrder(clientData, savedOrder) {
+    const metaMap = buildClientItemMetaMap(clientData);
     const includedRows = (clientData.bu_recipes || []).filter((r) => Boolean(r.is_included));
     const byPair = new Map();
     includedRows.forEach((r) => {
@@ -2032,18 +2069,27 @@
     const ordered = [];
     const seen = new Set();
 
+    const toOrderEntry = (rec) => {
+      const pairKey = `${rec.item_key}|||${rec.rel_path}`;
+      const meta = metaMap.get(pairKey) || metaMap.get(rec.item_key) || {};
+      const title =
+        formatTaxonomyPreferredTitle(meta.docClass, meta.preferredName) ||
+        rec.rel_path.split("/").pop() ||
+        rec.rel_path;
+      return {
+        item_key: rec.item_key,
+        rel_path: rec.rel_path,
+        bookmark_title: title,
+        freshness: rec.freshness || "CURRENT",
+      };
+    };
+
     (Array.isArray(savedOrder) ? savedOrder : []).forEach((entry) => {
       if (!entry) return;
       const key = `${entry.item_key || ""}|||${entry.rel_path || ""}`;
       if (byPair.has(key) && !seen.has(key)) {
         seen.add(key);
-        const rec = byPair.get(key);
-        ordered.push({
-          item_key: rec.item_key,
-          rel_path: rec.rel_path,
-          bookmark_title: rec.bookmark_title || rec.rel_path.split("/").pop() || rec.rel_path,
-          freshness: rec.freshness || "CURRENT",
-        });
+        ordered.push(toOrderEntry(byPair.get(key)));
       }
     });
 
@@ -2051,12 +2097,7 @@
       const key = `${rec.item_key}|||${rec.rel_path}`;
       if (!seen.has(key)) {
         seen.add(key);
-        ordered.push({
-          item_key: rec.item_key,
-          rel_path: rec.rel_path,
-          bookmark_title: rec.bookmark_title || rec.rel_path.split("/").pop() || rec.rel_path,
-          freshness: rec.freshness || "CURRENT",
-        });
+        ordered.push(toOrderEntry(rec));
       }
     });
 
