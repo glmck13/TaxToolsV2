@@ -10,7 +10,7 @@ Request JSON Body (action="upsert", default):
     "tax_year": "2026",
     "actor": "JAD",              // required preparer initials/name
     "ordered_items": [
-      {"item_key": "slot:0", "rel_path": "2026/W2_DHS.pdf"}
+      {"item_key": "slot:0", "rel_path": "2026/W2_DHS.pdf", "preferred_name": "W2_DHS.pdf"}
     ],
     "binder_note": "Reviewer note for TOC cover sheet."
   }
@@ -40,13 +40,13 @@ from uber_core import (
 )
 
 
-def _normalize_ordered_items(raw_items: Any) -> Tuple[List[Dict[str, str]], str]:
+def _normalize_ordered_items(raw_items: Any) -> Tuple[List[Dict[str, Any]], str]:
     if raw_items is None:
         return [], ""
     if not isinstance(raw_items, list):
         return [], "'ordered_items' must be a list of {item_key, rel_path} objects."
 
-    normalized: List[Dict[str, str]] = []
+    normalized: List[Dict[str, Any]] = []
     seen: Set[Tuple[str, str]] = set()
     for idx, entry in enumerate(raw_items):
         if not isinstance(entry, dict):
@@ -61,7 +61,12 @@ def _normalize_ordered_items(raw_items: Any) -> Tuple[List[Dict[str, str]], str]
         if pair in seen:
             continue
         seen.add(pair)
-        normalized.append({"item_key": item_key, "rel_path": rel_path})
+
+        item: Dict[str, Any] = {"item_key": item_key, "rel_path": rel_path}
+        pref = str(entry.get("preferred_name") or "").strip()
+        if pref:
+            item["preferred_name"] = pref
+        normalized.append(item)
 
     return normalized, ""
 
@@ -93,7 +98,7 @@ def main() -> None:
 
     tax_year = str(payload.get("tax_year") or get_default_tax_year()).strip()
 
-    ordered_items: List[Dict[str, str]] = []
+    ordered_items: List[Dict[str, Any]] = []
     binder_note = ""
     if action == "upsert":
         ordered_items, err = _normalize_ordered_items(payload.get("ordered_items"))

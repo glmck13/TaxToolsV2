@@ -34,6 +34,7 @@ from uber_core import (
     normalize_extra_page,
     normalize_http_url,
     normalize_sp_unique_id,
+    resolve_preferred_file_name,
     send_error,
     send_json,
 )
@@ -73,11 +74,6 @@ def _ta_to_effective_status(
     return ai_status
 
 
-def _is_valid_filename(name: str) -> bool:
-    clean = (name or "").strip()
-    return bool(clean) and "/" not in clean and "\\" not in clean and clean not in (".", "..")
-
-
 def _resolve_file_alias(
     alias_entry: Optional[Dict[str, Optional[str]]],
     rel_path: str,
@@ -90,22 +86,17 @@ def _resolve_file_alias(
     mode = (alias_entry or {}).get("alias_mode") or "auto_ai"
     raw_manual = (alias_entry or {}).get("display_name") or ""
     manual_name = raw_manual.strip() or None
-    base_name = (rel_path or "").split("/")[-1].strip()
 
-    if mode == "manual" and manual_name and _is_valid_filename(manual_name):
-        return "manual", manual_name, manual_name
-
-    if mode == "original":
-        return "original", None, base_name
-
-    suggestion = (suggested_filename or "").strip()
-    can_use_ai = (
-        bool(rel_path)
-        and " -> " not in rel_path
-        and _is_valid_filename(suggestion)
-        and suggestion.lower() != base_name.lower()
+    resolved = resolve_preferred_file_name(
+        rel_path=rel_path,
+        alias_mode=mode,
+        manual_display_name=manual_name,
+        suggested_filename=suggested_filename,
     )
-    resolved = suggestion if can_use_ai else base_name
+    if mode == "manual" and manual_name:
+        return "manual", manual_name, resolved
+    if mode == "original":
+        return "original", None, resolved
     return "auto_ai", None, resolved
 
 
@@ -267,17 +258,14 @@ def _load_bu_binder_recipe(
     qbo_id: str,
     tax_year: str,
 ) -> Optional[dict]:
-    try:
-        row = db.execute(
-            """
-            SELECT ordered_items_json, binder_note, updated_by, updated_at
-            FROM bu_binder_recipes
-            WHERE qbo_id = ? AND tax_year = ?
-            """,
-            (qbo_id, tax_year),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+    row = db.execute(
+        """
+        SELECT ordered_items_json, binder_note, updated_by, updated_at
+        FROM bu_binder_recipes
+        WHERE qbo_id = ? AND tax_year = ?
+        """,
+        (qbo_id, tax_year),
+    ).fetchone()
 
     if not row:
         return None
@@ -516,6 +504,7 @@ def build_merged_client_payload(
                     "alias_mode": alias_mode,
                     "manual_display_name": manual_name,
                     "display_name": resolved_name,
+                    "preferred_name": resolved_name,
                     "suggested_filename": slot_suggested,
                     "sha256": file_sha,
                     "sp_url": build_smart_sp_url(sp_folder, rp, uid, page=pg),
@@ -543,6 +532,7 @@ def build_merged_client_payload(
                     "alias_mode": alias_mode,
                     "manual_display_name": manual_name,
                     "display_name": resolved_name,
+                    "preferred_name": resolved_name,
                     "sp_url": build_smart_sp_url(sp_folder, rp, uid),
                 }
             )
@@ -617,6 +607,7 @@ def build_merged_client_payload(
                 "alias_mode": alias_mode,
                 "manual_display_name": manual_name,
                 "display_name": resolved_name,
+                "preferred_name": resolved_name,
                 "sha256": file_sha,
                 "sp_url": sp_url,
                 "mined_nuggets": ex.get("mined_nuggets") or [],

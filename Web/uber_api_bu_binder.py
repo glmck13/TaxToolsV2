@@ -156,6 +156,14 @@ def main() -> None:
             return
 
         slot_ctx_map = _build_slot_context_map(conn, qbo_id, tax_year)
+        for entry in draft_ordered_items or []:
+            if not isinstance(entry, dict):
+                continue
+            ik = str(entry.get("item_key") or "").strip()
+            pref = str(entry.get("preferred_name") or "").strip()
+            if ik and pref:
+                slot_ctx_map.setdefault(ik, {})["preferred_name"] = pref
+
         pdf_bytes, meta = compile_master_binder(
             conn=conn,
             qbo_id=qbo_id,

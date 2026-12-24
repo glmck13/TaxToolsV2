@@ -62,7 +62,7 @@ def _render_file_links_html(files: List[dict], is_superseded: bool = False) -> s
         return '<span class="muted">—</span>'
     parts = []
     for f in files:
-        rp = f.get("display_name") or f.get("rel_path") or ""
+        rp = f.get("preferred_name") or f.get("display_name") or f.get("rel_path") or ""
         pg = f.get("page")
         url = f.get("sp_url")
         label = f"{rp} (p. {pg})" if pg else rp
@@ -178,7 +178,7 @@ def render_archival_workpaper_html(
             else '<span class="muted">—</span>'
         )
         url = ex.get("sp_url")
-        fp = ex.get("display_name") or ex.get("file_path") or ""
+        fp = ex.get("preferred_name") or ex.get("display_name") or ex.get("file_path") or ""
         link_html = (
             f'<a class="doc-link" href="{_esc(url)}" target="_blank" rel="noopener">{_esc(fp)}</a>'
             if url
@@ -254,7 +254,7 @@ body {{ background: #ffffff; padding: 24px; }}
           <th>Final Status</th>
           <th>Matched Source Document(s)</th>
           <th>Notes &amp; Audit Trail</th>
-          <th>TA Disposition</th>
+          <th>TA Classification</th>
         </tr>
       </thead>
       <tbody>
@@ -272,7 +272,7 @@ body {{ background: #ffffff; padding: 24px; }}
           <th>Class</th>
           <th>SharePoint File</th>
           <th>Summary, Nuggets &amp; TA Notes</th>
-          <th>TA Disposition</th>
+          <th>TA Classification</th>
         </tr>
       </thead>
       <tbody>

@@ -8,7 +8,7 @@ and Apache CGI endpoints (uber_api_*.py).
 Provides:
   - Thread/process-safe SQLite connection manager (WAL mode + busy_timeout + FK enforcement)
   - Clean-slate DDL initializer rooted on `engaged_clients` (including `bu_recipes`, `bu_binder_recipes`, `file_aliases`)
-  - Canonical A-K doc_class taxonomy & deterministic binder ordering helpers
+  - Canonical A-K doc_class taxonomy, preferred-filename resolver, & deterministic binder ordering helpers
   - Fail-fast QBO -> SharePoint folder mapping loader
   - Microsoft Graph batch resolver for immutable SharePoint listItemUniqueId URLs
   - Advisory AI readiness evaluator + human-owned readiness seeding/overrides
@@ -109,6 +109,38 @@ def doc_class_sort_key(raw: Any) -> Tuple[int, str]:
     return (len(DOC_CLASS_ORDER), code or "ZZ")
 
 
+def resolve_preferred_file_name(
+    rel_path: Optional[str],
+    alias_mode: Optional[str] = "original",
+    manual_display_name: Optional[str] = None,
+    suggested_filename: Optional[str] = None,
+    source_label: Optional[str] = None,
+) -> str:
+    """
+    Single pure resolver for a document's preferred display name across UI, API,
+    and BU binder/TOC rendering.
+    """
+    raw_source = (source_label or "").strip()
+    if not raw_source:
+        rp = (rel_path or "").strip()
+        if " -> " in rp:
+            rp = rp.split(" -> ", 1)[1].strip()
+        raw_source = Path(rp).name if rp else ""
+
+    mode = (alias_mode or "original").strip()
+    if mode not in VALID_ALIAS_MODES:
+        mode = "original"
+
+    manual_name = (manual_display_name or "").strip()
+    suggested_name = (suggested_filename or "").strip()
+
+    if mode == "manual" and manual_name:
+        return manual_name
+    if mode == "auto_ai" and suggested_name:
+        return suggested_name
+    return raw_source or (rel_path or "").strip()
+
+
 def is_valid_item_key(item_key: Optional[str]) -> bool:
     """Validates canonical item keys ('slot:<index>' or 'extra:<rel_path>[#p<page>]')."""
     return bool(item_key and ITEM_KEY_PATTERN.match(item_key.strip()))
@@ -149,13 +181,14 @@ def build_item_context_map(
 ) -> Dict[str, Dict[str, Any]]:
     """
     Canonical builder mapping `item_key` ('slot:<idx>' or 'extra:<rel_path>[#p<page>]')
-    to `{"checklist_label": ..., "doc_class": ..., "mined_nuggets": ...}` from either a
-    parsed `reconciliation_json` dict or a merged client payload.
+    to `{"checklist_label": ..., "doc_class": ..., "mined_nuggets": ..., "preferred_name": ...}`
+    from either a parsed `reconciliation_json` dict or a merged client payload.
     """
     ctx_map: Dict[str, Dict[str, Any]] = {}
     if not isinstance(source, dict):
         return ctx_map
 
+    suggested_by_key: Dict[str, str] = {}
     raw_slots = source.get("checklist_slots")
     if raw_slots is None:
         raw_slots = source.get("checklist_results") or []
@@ -168,12 +201,33 @@ def build_item_context_map(
         except (TypeError, ValueError):
             continue
 
+        item_key = f"slot:{idx}"
+        suggested = str(slot.get("suggested_filename") or "").strip()
+        if suggested:
+            suggested_by_key[item_key] = suggested
+
+        matched = slot.get("matched_files") or []
+        first_match = matched[0] if matched and isinstance(matched[0], dict) else {}
+        rp = str(first_match.get("rel_path") or "").strip()
+        pref_name = (
+            resolve_preferred_file_name(
+                rel_path=rp,
+                alias_mode=first_match.get("alias_mode"),
+                manual_display_name=first_match.get("manual_display_name")
+                or first_match.get("display_name"),
+                suggested_filename=suggested,
+            )
+            if rp
+            else ""
+        )
+
         entry = {
             "checklist_label": format_slot_checklist_label(slot, fallback=f"Slot {idx + 1}"),
             "doc_class": normalize_doc_class(slot.get("doc_class")),
             "mined_nuggets": _normalize_nuggets(slot.get("mined_nuggets")),
+            "preferred_name": pref_name,
         }
-        ctx_map[f"slot:{idx}"] = entry
+        ctx_map[item_key] = entry
 
     raw_extras = source.get("extra_uploads")
     if raw_extras is None:
@@ -186,12 +240,19 @@ def build_item_context_map(
         if not fp:
             continue
         pg = normalize_extra_page(ex.get("page"))
+        pref_name = resolve_preferred_file_name(
+            rel_path=fp,
+            alias_mode=ex.get("alias_mode"),
+            manual_display_name=ex.get("manual_display_name") or ex.get("display_name"),
+            suggested_filename=ex.get("suggested_filename"),
+        )
         entry = {
             "checklist_label": str(ex.get("detected_summary") or fp).strip(),
             "doc_class": normalize_doc_class(
                 ex.get("effective_doc_class") or ex.get("doc_class")
             ),
             "mined_nuggets": _normalize_nuggets(ex.get("mined_nuggets")),
+            "preferred_name": pref_name,
         }
         ctx_map[build_extra_item_key(fp, pg)] = entry
         if include_path_fallbacks:
@@ -644,12 +705,9 @@ def recompute_effective_reconciliation_stats(
     if not recon_row or not recon_row["reconciliation_json"]:
         return None
 
-    ann_cols = {r["name"] for r in conn.execute("PRAGMA table_info(preparer_annotations);").fetchall()}
-    has_doc_col = "doc_class" in ann_cols
-    doc_sel = ", doc_class" if has_doc_col else ""
     ann_rows = conn.execute(
-        f"""
-        SELECT item_key, ta_disposition{doc_sel}
+        """
+        SELECT item_key, ta_disposition, doc_class
         FROM preparer_annotations
         WHERE qbo_id = ? AND tax_year = ?
         """,
@@ -663,7 +721,7 @@ def recompute_effective_reconciliation_stats(
             continue
         annotations_by_key[key] = {
             "ta_disposition": a["ta_disposition"],
-            "doc_class": a["doc_class"] if has_doc_col else None,
+            "doc_class": a["doc_class"],
         }
 
     try:

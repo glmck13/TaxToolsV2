@@ -128,19 +128,23 @@
         </div>
 
         <div class="client-actions-wrap no-print" id="clientActionButtons">
+          <label class="client-readiness-inline" for="clientReadinessSelect">
+            <span>Readiness</span>
+            <select id="clientReadinessSelect">
+              <option value="Incomplete">Incomplete</option>
+              <option value="Ready_For_Prep">Ready for Prep</option>
+              <option value="In_Progress">In Progress</option>
+              <option value="Done">Done</option>
+            </select>
+          </label>
           <div class="assign-wrap">
             <button id="assignToggleBtn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="assignPopover">
-              Assign &#9662;
+              Owner &amp; Stage &#9662;
             </button>
             <div id="assignPopover" class="assign-popover hidden" role="dialog" aria-label="Workflow assignment">
               <label class="assign-field">
-                <span>Readiness</span>
-                <select id="clientReadinessSelect">
-                  <option value="Incomplete">Incomplete</option>
-                  <option value="Ready_For_Prep">Ready for Prep</option>
-                  <option value="In_Progress">In Progress</option>
-                  <option value="Done">Done</option>
-                </select>
+                <span>Assigned</span>
+                <input id="assignedPreparerInput" type="text" maxlength="32" placeholder="Initials">
               </label>
               <label class="assign-field">
                 <span>Stage</span>
@@ -150,10 +154,6 @@
                   <option value="In_Prep">In Prep</option>
                   <option value="Review">Review</option>
                 </select>
-              </label>
-              <label class="assign-field">
-                <span>Assigned</span>
-                <input id="assignedPreparerInput" type="text" maxlength="32" placeholder="Initials">
               </label>
               <div class="assign-actions">
                 <button id="saveWorkflowBtn" class="btn btn-sm btn-primary" type="button">Save</button>
@@ -182,7 +182,7 @@
           <div class="toolbar-right no-print">
             <div id="bulkDispositionBar" class="bulk-disposition-bar hidden">
               <span id="bulkSelectedCount" class="muted" style="font-size:12px;">0 selected</span>
-              <select id="bulkTaDispositionSelect" aria-label="Bulk TA disposition">
+              <select id="bulkTaDispositionSelect" aria-label="Bulk TA classification">
                 <option value="Include">Include</option>
                 <option value="Review">Review</option>
                 <option value="Exclude">Exclude</option>
@@ -191,7 +191,7 @@
             </div>
             <input id="workpaperSearchInput" type="text" placeholder="Filter form, class, file, #, or note..." size="28">
             <select id="taDispositionFilter">
-              <option value="ALL">All TA Dispositions</option>
+              <option value="ALL">All TA Classifications</option>
               <option value="Include">Include</option>
               <option value="Review">Review</option>
               <option value="Exclude">Exclude</option>
@@ -210,9 +210,9 @@
                 <th class="sortable col-tight" data-wp-sort="checklist_num" title="Checklist # (manual on extras)">Chk # <span class="sort-indicator"></span></th>
                 <th class="sortable col-medium" data-wp-sort="form_category">Taxonomy <span class="sort-indicator"></span></th>
                 <th class="sortable col-fill" data-wp-sort="source_file">Source File <span class="sort-indicator"></span></th>
-                <th class="sortable col-narrow" data-wp-sort="ai_classification">AI Disposition<span class="sort-indicator"></span></th>
+                <th class="sortable col-narrow" data-wp-sort="ai_classification">AI Classification<span class="sort-indicator"></span></th>
                 <th class="sortable col-medium" data-wp-sort="ai_note">AI Note <span class="sort-indicator"></span></th>
-                <th class="sortable col-narrow" data-wp-sort="ta_classification">TA Disposition<span class="sort-indicator"></span></th>
+                <th class="sortable col-narrow" data-wp-sort="ta_classification">TA Classification<span class="sort-indicator"></span></th>
                 <th class="col-wide">TA Note</th>
                 <th class="sortable col-narrow" data-wp-sort="bu_recipe">BU Recipe <span class="sort-indicator"></span></th>
               </tr>

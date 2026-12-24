@@ -45,9 +45,11 @@ from uber_core import (
     connect_db,
     get_default_tax_year,
     get_engaged_client,
+    get_file_aliases_map,
     is_valid_item_key,
     normalize_sp_unique_id,
     read_cgi_json_body,
+    resolve_preferred_file_name,
     sanitize_actor,
     send_error,
 )
@@ -211,6 +213,15 @@ def main() -> None:
             send_error(str(exc), status_code=404)
             return
 
+        aliases_by_uid = get_file_aliases_map(conn, qbo_id, tax_year)
+        alias_entry = aliases_by_uid.get(hint_unique_id) if hint_unique_id else None
+        preview_filename = resolve_preferred_file_name(
+            rel_path=resolved_rp,
+            alias_mode=(alias_entry or {}).get("alias_mode") or "original",
+            manual_display_name=(alias_entry or {}).get("display_name"),
+            source_label=abs_path.name,
+        )
+
         if explicit_label and explicit_nuggets is not None:
             checklist_label = explicit_label
             mined_nuggets = explicit_nuggets
@@ -249,7 +260,7 @@ def main() -> None:
 
     _send_preview_pdf(
         pdf_bytes=pdf_bytes,
-        filename=abs_path.name,
+        filename=preview_filename,
         source_pages=source_pages,
         output_pages=output_pages,
         resolved_rel_path=resolved_rp,

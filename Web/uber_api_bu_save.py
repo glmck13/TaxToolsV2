@@ -40,7 +40,6 @@ Behavior:
 """
 
 import json
-import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -290,13 +289,17 @@ def main() -> None:
             conn.execute(
                 """
                 INSERT INTO bu_recipes (
-                    qbo_id, tax_year, item_key, rel_path,
+                    qbo_id, tax_year, item_key, rel_path, doc_class,
                     source_sha256, source_sp_unique_id,
                     is_included, bookmark_title,
                     recipe_json, updated_by, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(qbo_id, tax_year, item_key, rel_path) DO UPDATE SET
+                    doc_class = CASE
+                        WHEN ? THEN excluded.doc_class
+                        ELSE bu_recipes.doc_class
+                    END,
                     source_sha256 = excluded.source_sha256,
                     source_sp_unique_id = excluded.source_sp_unique_id,
                     is_included = excluded.is_included,
@@ -310,6 +313,7 @@ def main() -> None:
                     tax_year,
                     item_key,
                     rel_path,
+                    final_doc_class,
                     final_sha,
                     final_uid,
                     final_included,
@@ -317,21 +321,9 @@ def main() -> None:
                     recipe_json_str,
                     actor,
                     now,
+                    1 if has_doc_class else 0,
                 ),
             )
-
-            if has_doc_class:
-                try:
-                    conn.execute(
-                        """
-                        UPDATE bu_recipes
-                        SET doc_class = ?
-                        WHERE qbo_id = ? AND tax_year = ? AND item_key = ? AND rel_path = ?
-                        """,
-                        (final_doc_class, qbo_id, tax_year, item_key, rel_path),
-                    )
-                except sqlite3.OperationalError:
-                    pass
 
             if has_disp or has_doc_class:
                 ann_note = existing_ann["ta_note"] if existing_ann else ""
