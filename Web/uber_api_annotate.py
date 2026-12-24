@@ -376,11 +376,7 @@ def main() -> None:
                     return
 
                 if alias_mode == "manual":
-                    raw_name = (
-                        alias_update["manual_name"]
-                        if "manual_name" in alias_update
-                        else alias_update.get("display_name")
-                    )
+                    raw_name = alias_update.get("manual_name")
                     clean_name = "" if raw_name is None else str(raw_name).strip()
                     if not clean_name:
                         send_error(

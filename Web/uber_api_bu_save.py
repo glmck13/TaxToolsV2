@@ -174,6 +174,7 @@ def main() -> None:
             return
 
         if action == "delete":
+            now_iso = utc_now_iso()
             with conn:
                 cur = conn.execute(
                     """
@@ -183,6 +184,25 @@ def main() -> None:
                     (qbo_id, tax_year, item_key, rel_path),
                 )
                 deleted = cur.rowcount
+
+                remaining = conn.execute(
+                    """
+                    SELECT 1
+                    FROM bu_recipes
+                    WHERE qbo_id = ? AND tax_year = ? AND item_key = ? AND is_included = 1
+                    LIMIT 1
+                    """,
+                    (qbo_id, tax_year, item_key),
+                ).fetchone()
+                if remaining is None:
+                    conn.execute(
+                        """
+                        UPDATE preparer_annotations
+                        SET bu_included = 0, updated_by = ?, updated_at = ?
+                        WHERE qbo_id = ? AND tax_year = ? AND item_key = ? AND bu_included != 0
+                        """,
+                        (actor, now_iso, qbo_id, tax_year, item_key),
+                    )
             bu_count = _fetch_included_count(conn, qbo_id, tax_year)
             send_json(
                 {

@@ -757,25 +757,17 @@
   function renderFinancialRollup(rollup) {
     const el = $("clientFinancialRollup");
     if (!el) return;
-    if (!rollup || typeof rollup !== "object") {
+    const rawSummary =
+      rollup && typeof rollup === "object" && typeof rollup.formatted_summary === "string"
+        ? rollup.formatted_summary
+        : "";
+    const summary = rawSummary.trim();
+    if (!summary) {
       el.classList.add("hidden");
       el.innerHTML = "";
       return;
     }
-    const entries = Object.entries(rollup).filter(
-      ([, v]) => v !== null && v !== undefined && v !== "" && typeof v !== "object"
-    );
-    if (entries.length === 0) {
-      el.classList.add("hidden");
-      el.innerHTML = "";
-      return;
-    }
-    el.innerHTML = entries
-      .map(([k, v]) => {
-        const label = k.replace(/_/g, " ");
-        return `<span class="rollup-chip"><span>${escapeHtml(label)}:</span><strong>${escapeHtml(v)}</strong></span>`;
-      })
-      .join("");
+    el.innerHTML = `<span class="rollup-chip"><strong>${escapeHtml(summary)}</strong></span>`;
     el.classList.remove("hidden");
   }
 
@@ -2533,7 +2525,7 @@
     const payload = {
       sp_unique_id: spUniqueId,
       alias_mode: aliasMode,
-      display_name: aliasMode === "manual" ? manualName : "",
+      manual_name: aliasMode === "manual" ? manualName : "",
     };
 
     try {
@@ -2569,7 +2561,8 @@
         rel_path: relPath,
         actor,
       });
-      await saveItemAnnotation(itemKey, { bu_included: 0 }, "Discarded BU recipe.");
+      showToast("Discarded BU recipe.");
+      await openClientView(c.qbo_id, false);
     } catch (err) {
       showToast(`BU discard failed: ${err.message}`);
       await openClientView(c.qbo_id, false);

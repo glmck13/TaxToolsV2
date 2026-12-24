@@ -75,12 +75,21 @@ def main() -> None:
         conn.close()
 
     clients = []
+    valid_statuses = {"Incomplete", "Ready_For_Prep", "In_Progress", "Done"}
+    status_to_count_key = {
+        "Incomplete": "incomplete",
+        "Ready_For_Prep": "ready_for_prep",
+        "In_Progress": "in_progress",
+        "Done": "done",
+        "Filed_Archived": "filed_archived",
+    }
+
     counts = {
         "total_clients": 0,
-        "ready": 0,
-        "prep_startable": 0,
-        "blocked": 0,
-        "not_scanned": 0,
+        "incomplete": 0,
+        "ready_for_prep": 0,
+        "in_progress": 0,
+        "done": 0,
         "filed_archived": 0,
         "pending_refreshes": 0,
     }
@@ -107,18 +116,17 @@ def main() -> None:
         ref_pend = bool(row["refresh_pending"])
         pa_pend = bool(row["pa_event_pending"])
 
-        counts["total_clients"] += 1
         if stage == "Filed_Archived":
-            counts["filed_archived"] += 1
-        elif not is_scanned:
-            counts["not_scanned"] += 1
+            effective_status = "Filed_Archived"
+        elif readiness_status in valid_statuses:
+            effective_status = readiness_status
         elif tier == "Ready":
-            counts["ready"] += 1
-        elif tier == "Prep_Startable":
-            counts["prep_startable"] += 1
+            effective_status = "Ready_For_Prep"
         else:
-            counts["blocked"] += 1
+            effective_status = "Incomplete"
 
+        counts["total_clients"] += 1
+        counts[status_to_count_key[effective_status]] += 1
         if ref_pend:
             counts["pending_refreshes"] += 1
 
